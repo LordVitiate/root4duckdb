@@ -1,3 +1,4 @@
+#include "root4duckdb/serialized/root_primitive_decoder.hpp"
 #include "root4duckdb/serialized/root_serialized_reader.hpp"
 
 #include "root4duckdb/serialized/root_serialized_codec_utils.hpp"
@@ -13,11 +14,12 @@ namespace duckdb::rootlake
 namespace
 {
 
+template <class OUTPUT, class DECODE>
 bool AppendNestedFixedValues(const uint8_t* bytes, size_t frame_end, uint64_t payload_offset, uint64_t outer,
                              uint64_t inner, const SerializedReadPlan& plan, const SerializedEntryLayout& layout,
-                             SerializedPrimitiveKind primitive_kind, uint64_t max_values_per_entry,
-                             std::vector<RootPrimitiveValue>& values, std::vector<int32_t>& flat_indices,
-                             std::string& failure_reason, bool collect_indices)
+                             uint64_t max_values_per_entry, OUTPUT& values, DECODE decode,
+                             std::vector<int32_t>& flat_indices,
+                             std::string& failure_reason, bool collect_indices, const SelectionSpanSet* selection)
 {
     if (!layout.value_bytes || !plan.fixed_array_length ||
         plan.fixed_array_length > max_values_per_entry - values.size() ||
@@ -29,18 +31,55 @@ bool AppendNestedFixedValues(const uint8_t* bytes, size_t frame_end, uint64_t pa
         failure_reason = "nested fixed member exceeds framed object bounds or value limits";
         return false;
     }
+    std::vector<int32_t> coordinates;
+    if (selection && !selection->IsAll())
+    {
+        coordinates.reserve(plan.index_depth);
+    }
     for (uint64_t element = 0; element < plan.fixed_array_length; ++element)
     {
-        RootPrimitiveValue value;
-        const auto* pointer = bytes + payload_offset + element * layout.value_bytes;
-        if (!serialized_codec::DecodePrimitive(pointer, primitive_kind, value))
+        if (selection && !selection->IsAll())
         {
-            failure_reason = "nested fixed member has unsupported primitive encoding";
-            return false;
+            coordinates.clear();
+            coordinates.push_back(static_cast<int32_t>(outer));
+            coordinates.push_back(static_cast<int32_t>(inner));
+            if (plan.fixed_array_length > 1)
+            {
+                if (plan.array_dimensions.empty())
+                {
+                    coordinates.push_back(static_cast<int32_t>(element));
+                }
+                else
+                {
+                    const auto offset = coordinates.size();
+                    coordinates.resize(offset + plan.array_dimensions.size());
+                    uint64_t remainder = element;
+                    for (size_t i = plan.array_dimensions.size(); i > 0; --i)
+                    {
+                        const auto extent = plan.array_dimensions[i - 1];
+                        if (!extent)
+                        {
+                            failure_reason = "nested fixed member has a zero array dimension";
+                            return false;
+                        }
+                        coordinates[offset + i - 1] = static_cast<int32_t>(remainder % extent);
+                        remainder /= extent;
+                    }
+                }
+            }
+            if (!selection->Accept(coordinates))
+            {
+                continue;
+            }
         }
-        values.push_back(value);
+        values.push_back(decode(bytes + payload_offset + element * layout.value_bytes));
         if (!collect_indices)
         {
+            continue;
+        }
+        if (selection && !selection->IsAll())
+        {
+            flat_indices.insert(flat_indices.end(), coordinates.begin(), coordinates.end());
             continue;
         }
         flat_indices.push_back(static_cast<int32_t>(outer));
@@ -76,8 +115,9 @@ bool AppendNestedFixedValues(const uint8_t* bytes, size_t frame_end, uint64_t pa
 
 bool DecodeNestedMemberWise(TBufferFile& buffer, const SerializedReadPlan& plan, uint64_t frame_end,
                             uint64_t outer_count, uint64_t max_values_per_entry, SerializedPrimitiveKind primitive_kind,
-                            SerializedNestedFixedLayoutCache& layout_cache, std::vector<RootPrimitiveValue>& values,
-                            std::vector<int32_t>& flat_indices, std::string& failure_reason, bool collect_indices)
+                            SerializedNestedFixedLayoutCache& layout_cache, RootNumericBuffer& values,
+                            std::vector<int32_t>& flat_indices, std::string& failure_reason, bool collect_indices,
+                            const SelectionSpanSet* selection)
 {
     // One framed STL header precedes all outer elements. Each element has a
     // count followed by column-oriented member-wise payloads.
@@ -104,7 +144,8 @@ bool DecodeNestedMemberWise(TBufferFile& buffer, const SerializedReadPlan& plan,
     }
     const auto& layout = layout_cache.layout;
     const uint64_t element_stride = layout_cache.element_stride;
-    if (!layout.value_bytes || plan.fixed_array_length > std::numeric_limits<uint64_t>::max() / layout.value_bytes)
+    if (!layout.value_bytes || layout.value_bytes != serialized_codec::PrimitiveWidth(primitive_kind) ||
+        plan.fixed_array_length > std::numeric_limits<uint64_t>::max() / layout.value_bytes)
     {
         failure_reason = "nested member-wise projected array size overflows";
         return false;
@@ -123,6 +164,7 @@ bool DecodeNestedMemberWise(TBufferFile& buffer, const SerializedReadPlan& plan,
     }
 
     const auto* bytes = reinterpret_cast<const uint8_t*>(buffer.Buffer());
+    uint64_t raw_values = 0;
     for (uint64_t outer = 0; outer < outer_count; ++outer)
     {
         const Int_t count_position = buffer.Length();
@@ -135,12 +177,13 @@ bool DecodeNestedMemberWise(TBufferFile& buffer, const SerializedReadPlan& plan,
         Int_t signed_count = -1;
         buffer.ReadInt(signed_count);
         if (signed_count < 0 || static_cast<uint64_t>(signed_count) > max_values_per_entry / plan.fixed_array_length ||
-            static_cast<uint64_t>(signed_count) * plan.fixed_array_length > max_values_per_entry - values.size())
+            static_cast<uint64_t>(signed_count) * plan.fixed_array_length > max_values_per_entry - raw_values)
         {
             failure_reason = "nested member-wise STL count exceeds configured limits";
             return false;
         }
         const uint64_t count = static_cast<uint32_t>(signed_count);
+        raw_values += count * plan.fixed_array_length;
         const Int_t data_position = buffer.Length();
         if (data_position < 0 || static_cast<uint64_t>(data_position) > frame_end ||
             (element_stride && count > (frame_end - static_cast<uint64_t>(data_position)) / element_stride))
@@ -156,14 +199,31 @@ bool DecodeNestedMemberWise(TBufferFile& buffer, const SerializedReadPlan& plan,
             failure_reason = "nested member-wise projected column exceeds its container body";
             return false;
         }
-        for (uint64_t inner = 0; inner < count; ++inner)
-        {
-            if (!AppendNestedFixedValues(bytes, body_end, payload_start + inner * projected_width, outer, inner, plan,
-                                         layout, primitive_kind, max_values_per_entry, values, flat_indices,
-                                         failure_reason, collect_indices))
+        if (!serialized_codec::PrimitiveDecoder::DecodeRange(primitive_kind, values,
+            [&](auto& output, auto decode)
             {
-                return false;
+                for (uint64_t inner = 0; inner < count; ++inner)
+                {
+                    const int32_t prefix[] = {static_cast<int32_t>(outer), static_cast<int32_t>(inner)};
+                    if (selection && !selection->MayContain(prefix, 2))
+                    {
+                        continue;
+                    }
+                    if (!AppendNestedFixedValues(bytes, body_end, payload_start + inner * projected_width, outer,
+                                                 inner, plan, layout, max_values_per_entry, output, decode,
+                                                 flat_indices, failure_reason, collect_indices, selection))
+                    {
+                        return false;
+                    }
+                }
+                return true;
+            }))
+        {
+            if (failure_reason.empty())
+            {
+                failure_reason = "nested fixed member has unsupported primitive encoding";
             }
+            return false;
         }
         buffer.SetBufferOffset(static_cast<Int_t>(body_end));
     }
@@ -179,9 +239,11 @@ bool DecodeNestedMemberWise(TBufferFile& buffer, const SerializedReadPlan& plan,
 
 bool DecodeSerializedNestedFixedColumn(TBufferFile& buffer, const SerializedReadPlan& plan, size_t entry_size,
                                        uint64_t outer_count, uint64_t max_values_per_entry,
+                                       SerializedPrimitiveKind primitive_kind,
                                        SerializedNestedFixedLayoutCache& layout_cache,
-                                       std::vector<RootPrimitiveValue>& values, std::vector<int32_t>& flat_indices,
-                                       std::string& failure_reason, bool collect_indices)
+                                       RootNumericBuffer& values, std::vector<int32_t>& flat_indices,
+                                       std::string& failure_reason, bool collect_indices,
+                                       const SelectionSpanSet* selection)
 {
     values.clear();
     flat_indices.clear();
@@ -193,7 +255,6 @@ bool DecodeSerializedNestedFixedColumn(TBufferFile& buffer, const SerializedRead
         failure_reason = "nested offset projection has invalid class or primitive metadata";
         return false;
     }
-    const auto primitive_kind = ClassifySerializedPrimitive(plan.value_type);
     if (primitive_kind == SerializedPrimitiveKind::UNKNOWN ||
         serialized_codec::PrimitiveWidth(primitive_kind) != plan.value_bytes)
     {
@@ -232,7 +293,7 @@ bool DecodeSerializedNestedFixedColumn(TBufferFile& buffer, const SerializedRead
         return false;
     }
     if (!DecodeNestedMemberWise(buffer, plan, frame_end, outer_count, max_values_per_entry, primitive_kind,
-                                layout_cache, values, flat_indices, failure_reason, collect_indices))
+                                layout_cache, values, flat_indices, failure_reason, collect_indices, selection))
     {
         values.clear();
         flat_indices.clear();

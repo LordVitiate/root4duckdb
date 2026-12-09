@@ -1,4 +1,5 @@
 #include "root4duckdb/index/root_index_metadata.hpp"
+#include "root4duckdb/index/root_index_schema.hpp"
 #include "root4duckdb/index/root_index_pipeline_utils.hpp"
 
 #include "root4duckdb/core/root_lake_common.hpp"
@@ -10,7 +11,6 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
-#include <tuple>
 
 #include <nlohmann/json.hpp>
 
@@ -21,11 +21,6 @@ namespace fs = std::filesystem;
 
 namespace
 {
-
-static uint64_t StringBytes(const std::string& value)
-{
-    return static_cast<uint64_t>(value.capacity());
-}
 
 static void AppendValues(Appender& appender, const std::vector<Value>& values)
 {
@@ -48,37 +43,6 @@ static Value NullableBlob(const std::string& value)
 }
 
 } // namespace
-
-uint64_t RootFileIndexMetadata::EstimatedBytes() const
-{
-    uint64_t bytes =
-        files.capacity() * sizeof(RootFileMetadataRow) + schemas.capacity() * sizeof(RootSchemaMetadataRow) +
-        access.capacity() * sizeof(RootAccessMetadataRow) + baskets.capacity() * sizeof(RootBasketMetadataRow);
-    for (const auto& row : files)
-    {
-        bytes += StringBytes(row.dataset_id) + StringBytes(row.snapshot_id) + StringBytes(row.file_id) +
-                 StringBytes(row.root_uri) + StringBytes(row.tree_name) + StringBytes(row.schema_id) +
-                 StringBytes(row.column_id);
-    }
-    for (const auto& row : schemas)
-    {
-        bytes += StringBytes(row.schema_id) + StringBytes(row.column_id) + StringBytes(row.logical_path) +
-                 StringBytes(row.root_class) + StringBytes(row.root_type) + StringBytes(row.duckdb_type) +
-                 StringBytes(row.access_plan_id) + StringBytes(row.index_signature);
-    }
-    for (const auto& row : access)
-    {
-        bytes += StringBytes(row.access_plan_id) + StringBytes(row.field_name) + StringBytes(row.root_type) +
-                 StringBytes(row.array_dimensions);
-    }
-    for (const auto& row : baskets)
-    {
-        bytes += StringBytes(row.snapshot_id) + StringBytes(row.file_id) + StringBytes(row.column_id) +
-                 StringBytes(row.basket_branch_name) + StringBytes(row.basket_branch_mode) +
-                 StringBytes(row.bloom_filter);
-    }
-    return bytes;
-}
 
 class RootIndexMetadataWriter::Impl
 {
@@ -173,7 +137,8 @@ class RootIndexMetadataWriter::Impl
                                        Value::UBIGINT(row.nan_count),
                                        Value::UBIGINT(row.pos_inf_count),
                                        Value::UBIGINT(row.neg_inf_count),
-                                       NullableBlob(row.bloom_filter)});
+                                       NullableBlob(row.bloom_filter),
+                                       NullableBlob(row.section_map)});
             }
             baskets.Close();
             Run("COMMIT", "commit typed metadata append");
@@ -208,32 +173,11 @@ class RootIndexMetadataWriter::Impl
   private:
     void CreateBuffers()
     {
-        Run("CREATE TEMP TABLE root_index_files ("
-            "index_version UINTEGER, dataset_id VARCHAR, snapshot_id VARCHAR, file_id VARCHAR, root_uri VARCHAR, "
-            "tree_name VARCHAR, schema_id VARCHAR, column_id VARCHAR, event_base UBIGINT, total_entries UBIGINT, "
-            "file_size UBIGINT, mtime_ns BIGINT, min_value DOUBLE, max_value DOUBLE, value_count UBIGINT, "
-            "null_count UBIGINT, nan_count UBIGINT, pos_inf_count UBIGINT, neg_inf_count UBIGINT, basket_count "
-            "UBIGINT)",
-            "create typed files buffer");
-        Run("CREATE TEMP TABLE root_index_schemas ("
-            "index_version UINTEGER, schema_id VARCHAR, column_id VARCHAR, logical_path VARCHAR, root_class VARCHAR, "
-            "root_type VARCHAR, duckdb_type VARCHAR, access_plan_id VARCHAR, index_signature VARCHAR, container_depth "
-            "UINTEGER)",
-            "create typed schemas buffer");
-        Run("CREATE TEMP TABLE root_index_access ("
-            "index_version UINTEGER, access_plan_id VARCHAR, level_no UINTEGER, field_name VARCHAR, root_type VARCHAR, "
-            "offset_in_parent BIGINT, cumulative_offset BIGINT, is_pointer BOOLEAN, is_container BOOLEAN, "
-            "is_primitive BOOLEAN, is_string BOOLEAN, is_fixed_array BOOLEAN, array_rank UINTEGER, "
-            "array_length UBIGINT, array_dimensions VARCHAR, element_size UINTEGER)",
-            "create typed access buffer");
-        Run("CREATE TEMP TABLE root_index_baskets ("
-            "index_version UINTEGER, snapshot_id VARCHAR, file_id VARCHAR, column_id VARCHAR, basket_id UINTEGER, "
-            "basket_branch_name VARCHAR, basket_branch_mode VARCHAR, entry_begin UBIGINT, entry_end UBIGINT, "
-            "event_base UBIGINT, flat_value_begin UBIGINT, value_count UBIGINT, physical_offset UBIGINT, "
-            "key_length UINTEGER, compressed_size UINTEGER, uncompressed_size UINTEGER, compression UINTEGER, "
-            "min_value DOUBLE, max_value DOUBLE, null_count UBIGINT, nan_count UBIGINT, pos_inf_count UBIGINT, "
-            "neg_inf_count UBIGINT, bloom_filter BLOB)",
-            "create typed baskets buffer");
+        for (const auto* table : {"files", "schemas", "access", "baskets"})
+        {
+            Run("CREATE TEMP TABLE root_index_" + std::string(table) + " (" + RootIndexColumnDefinitions(table) + ")",
+                "create typed metadata buffer");
+        }
     }
     void Run(const std::string& sql, const std::string& label)
     {
@@ -243,8 +187,10 @@ class RootIndexMetadataWriter::Impl
     void FlushTable(const fs::path& checkpoint, const std::string& table, const std::string& file_prefix, bool distinct)
     {
         const auto path = checkpoint / (file_prefix + ".parquet");
-        Run("COPY (SELECT " + std::string(distinct ? "DISTINCT " : "") + "* FROM " + table + ") TO " +
-                SqlLiteral(path.string()) + " (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 262144)",
+        const auto name = table.substr(std::string("root_index_").size());
+        Run("COPY (SELECT " + std::string(distinct ? "DISTINCT " : "") + RootIndexParquetProjection(name) +
+                " FROM " + table + ") TO " + SqlLiteral(path.string()) +
+                " (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 262144, " + RootIndexFieldIdsSQL(name) + ")",
             "flush " + file_prefix + " Parquet segment");
     }
     void Flush()
@@ -335,43 +281,6 @@ void RootIndexMetadataWriter::Append(const RootFileIndexMetadata& metadata, cons
 void RootIndexMetadataWriter::Finish()
 {
     impl->Finish();
-}
-
-void CompactRootIndexParquet(DatabaseInstance& database, const std::string& staging_root)
-{
-    Connection connection(database);
-    const auto staging = fs::path(staging_root);
-    const auto parts = staging / "parts";
-    const std::vector<std::tuple<std::string, std::string, bool>> tables = {
-        {"root_files.parquet", "root_files.parquet", false},
-        {"root_schemas.parquet", "root_schemas.parquet", true},
-        {"root_access_levels.parquet", "root_access_levels.parquet", true},
-        {"root_baskets.parquet", "root_baskets.parquet", false},
-    };
-    for (const auto& entry : tables)
-    {
-        const auto final = staging / std::get<1>(entry);
-        if (fs::exists(final))
-        {
-            auto verify = connection.Query("SELECT count(*) FROM read_parquet(" + SqlLiteral(final.string()) + ")");
-            EnsureQueryOK(*verify, "validate completed ROOT metadata compaction");
-            continue;
-        }
-        const auto pending = fs::path(final.string() + ".pending");
-        std::error_code error;
-        fs::remove(pending, error);
-        if (error)
-        {
-            throw IOException("Cannot clear abandoned ROOT compaction: " + error.message());
-        }
-        const auto glob = SqlLiteral((parts / "*" / "segment-*" / std::get<0>(entry)).string());
-        auto result = connection.Query("COPY (SELECT " + std::string(std::get<2>(entry) ? "DISTINCT " : "") +
-                                       "* FROM read_parquet(" + glob + ", union_by_name=true)) TO " +
-                                       SqlLiteral(pending.string()) +
-                                       " (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 262144)");
-        EnsureQueryOK(*result, "compact " + std::get<1>(entry));
-        fs::rename(pending, final);
-    }
 }
 
 } // namespace duckdb::rootlake

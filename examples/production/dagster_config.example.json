@@ -12,8 +12,6 @@
   "dictionary": "/data/libExperiment.so",
   "duckdb": "../../build/release/duckdb",
   "execution_backend": "htcondor",
-  "attach_sql": "attach-iceberg-rest.example.sql",
-  "compaction_sql": "iceberg_compaction.sql.example",
   "resources": {
     "target_chunk_seconds": 21600,
     "throughput_bytes_per_second": 35000000,
@@ -24,15 +22,10 @@
     "job_flavour": "workday"
   },
   "iceberg": {
-    "enabled": true,
-    "catalog": "experiment_iceberg",
-    "namespace": "root4duckdb",
-    "prefix": "example_period",
-    "require_compaction": true
+    "enabled": false
   },
   "dagster": {
     "retries": 3,
-    "retry_delay_seconds": 30,
-    "cleanup_orphans": false
+    "retry_delay_seconds": 30
   }
 }

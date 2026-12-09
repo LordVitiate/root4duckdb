@@ -1,4 +1,4 @@
-#include "root4duckdb/dataset/root_dataset_pruning.hpp"
+#include "root4duckdb/dataset/root_dataset_filters.hpp"
 
 namespace duckdb::rootlake
 {
@@ -28,7 +28,8 @@ bool PassesDatasetEntryFilters(ClientContext& context, DatasetLocalState& local,
                                   {
                                       if (column == 0)
                                       {
-                                          return RootScalarActual::Event(local.current_task.event_base + entry_id);
+                                          const auto& file = global.file_plans[local.current_task.file_plan_idx];
+                                          return RootScalarActual::Event(file.event_base + entry_id);
                                       }
                                       if (column == bind.entry_id_column)
                                       {
@@ -36,7 +37,8 @@ bool PassesDatasetEntryFilters(ClientContext& context, DatasetLocalState& local,
                                       }
                                       if (column == bind.source_id_column)
                                       {
-                                          return RootScalarActual::String(local.current_task.file_id);
+                                          return RootScalarActual::String(
+                                              global.file_plans[local.current_task.file_plan_idx].file_id);
                                       }
                                       return RootScalarActual::Null(LogicalType::SQLNULL);
                                   });
@@ -57,14 +59,14 @@ static RootScalarActual DatasetPrimitiveActual(const LogicalType& type, const Ro
 }
 
 static RootScalarActual DatasetRowActual(const DatasetBindData& bind, const DatasetLocalState& local, idx_t column,
-                                         uint64_t event_fk, double value, const RootPrimitiveValue* typed_value,
+                                         uint64_t event_fk, const RootPrimitiveValue& value,
                                          const int32_t* indices, idx_t index_count)
 {
     if (column == 0)
     {
         return RootScalarActual::Event(event_fk);
     }
-    if (column >= 1 && column < bind.value_column)
+    if (column < bind.value_column)
     {
         const idx_t position = column - 1;
         return RootScalarActual::Index(position < index_count ? std::optional<int32_t>(indices[position])
@@ -72,8 +74,7 @@ static RootScalarActual DatasetRowActual(const DatasetBindData& bind, const Data
     }
     if (column == bind.value_column)
     {
-        return typed_value ? DatasetPrimitiveActual(bind.value_type, *typed_value)
-                           : RootScalarActual::Numeric(bind.value_type, value);
+        return DatasetPrimitiveActual(bind.value_type, value);
     }
     if (column == bind.source_id_column)
     {
@@ -86,28 +87,51 @@ static RootScalarActual DatasetRowActual(const DatasetBindData& bind, const Data
     return RootScalarActual::Null(LogicalType::SQLNULL);
 }
 
-bool PassesFilters(ClientContext& context, DatasetLocalState& local, const DatasetBindData& bind,
-                   const DatasetGlobalState& global, uint64_t event_fk, double numeric_value, const int32_t* indices,
-                   idx_t index_count)
+static bool PassesMultiColumnFilters(ClientContext& context, DatasetLocalState& local, const DatasetBindData& bind,
+                                    const DatasetGlobalState& global, uint64_t event_fk,
+                                    const RootPrimitiveValue& value, const int32_t* indices, idx_t index_count)
 {
-    return EvaluateRootRowFilters(context, local.filter_evaluator, global.element_filters,
-                                  [&](idx_t column)
-                                  {
-                                      return DatasetRowActual(bind, local, column, event_fk, numeric_value, nullptr,
-                                                              indices, index_count);
-                                  });
+    for (const auto& filter : global.multi_column_filters)
+    {
+        std::vector<RootScalarActual> columns;
+        columns.reserve(filter.columns.size());
+        for (const auto column : filter.columns)
+        {
+            columns.push_back(
+                DatasetRowActual(bind, local, column, event_fk, value, indices, index_count));
+        }
+        if (!local.filter_evaluator.EvaluateExpression(context, *filter.expression, columns))
+        {
+            return false;
+        }
+    }
+    return true;
 }
 
-bool PassesTypedFilters(ClientContext& context, DatasetLocalState& local, const DatasetBindData& bind,
-                        const DatasetGlobalState& global, uint64_t event_fk, const RootPrimitiveValue& numeric_value,
-                        const int32_t* indices, idx_t index_count)
+bool PassesDatasetRowFilters(ClientContext& context, DatasetLocalState& local, const DatasetBindData& bind,
+                            const DatasetGlobalState& global, uint64_t event_fk, const RootPrimitiveValue& value,
+                            const int32_t* indices, idx_t index_count)
 {
-    return EvaluateRootRowFilters(context, local.filter_evaluator, global.element_filters,
-                                  [&](idx_t column)
-                                  {
-                                      return DatasetRowActual(bind, local, column, event_fk, 0, &numeric_value, indices,
-                                                              index_count);
-                                  });
+    for (idx_t i = 0; i < global.element_filters.size(); ++i)
+    {
+        const auto& binding = global.element_filters[i];
+        if (i < local.structural_index_predicates.size() && local.structural_index_predicates[i] &&
+            local.path_reader.SerializedActive() && indices && binding.column_id > 0 &&
+            binding.column_id <= index_count && indices[binding.column_id - 1] >= 0)
+        {
+            if (!local.structural_index_predicates[i]->Accept(
+                    static_cast<uint64_t>(indices[binding.column_id - 1])))
+            {
+                return false;
+            }
+        }
+        else if (!local.filter_evaluator.Evaluate(context, *binding.filter,
+                     DatasetRowActual(bind, local, binding.column_id, event_fk, value, indices, index_count)))
+        {
+            return false;
+        }
+    }
+    return PassesMultiColumnFilters(context, local, bind, global, event_fk, value, indices, index_count);
 }
 
 } // namespace duckdb::rootlake

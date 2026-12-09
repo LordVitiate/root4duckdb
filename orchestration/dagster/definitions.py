@@ -19,7 +19,7 @@ if str(PRODUCTION) not in sys.path:
     sys.path.insert(0, str(PRODUCTION))
 
 from pipeline_config import artifact_paths, load_config  # noqa: E402
-from run_pipeline import cleanup, commit, compact, discover, execute_one, plan, validate  # noqa: E402
+from run_pipeline import discover, execute_one, plan, validate  # noqa: E402
 
 
 def _mapping_key(chunk_id: str) -> str:
@@ -65,9 +65,9 @@ def index_chunk(context: dg.OpExecutionContext, chunk_id: str) -> dict:
     backend = config["execution_backend"]
     context.log.info("chunk=%s backend=%s", chunk_id, backend)
     execute_one(config, paths, chunk_id)
-    success = Path(config["chunks_dir"]) / chunk_id / "_SUCCESS.json"
+    success = Path(config["chunks_dir"]) / chunk_id / "checkpoint.json"
     if not success.is_file():
-        raise dg.Failure(f"chunk {chunk_id} completed without a valid _SUCCESS.json")
+        raise dg.Failure(f"chunk {chunk_id} completed without a valid checkpoint.json")
     status = json.loads(success.read_text(encoding="utf-8"))
     context.add_output_metadata({
         "chunk_id": chunk_id,
@@ -98,73 +98,10 @@ def validate_all_chunks(context: dg.OpExecutionContext, statuses: list[dict]) ->
     return report
 
 
-@dg.op(
-    required_resource_keys={"production_config"},
-    retry_policy=dg.RetryPolicy(max_retries=2, delay=60),
-    tags={"root4duckdb/pool": "single-committer"},
-)
-def single_iceberg_commit(context: dg.OpExecutionContext, validation_report: dict) -> dict:
-    config = context.resources.production_config
-    paths = artifact_paths(config)
-    if not validation_report:
-        raise dg.Failure("single committer received no validation report")
-    commit(config, paths)
-    if config["iceberg"]["enabled"]:
-        status_path = Path(paths["commit_status"])
-        if not status_path.is_file():
-            raise dg.Failure("Iceberg commit returned without commit-status.json")
-        status = json.loads(status_path.read_text(encoding="utf-8"))
-    else:
-        status = {"state": "skipped", "reason": "iceberg.disabled"}
-    context.add_output_metadata({
-        "state": str(status.get("state", "unknown")),
-        "status": dg.MetadataValue.path(paths["commit_status"]),
-    })
-    return status
-
-
-@dg.op(
-    required_resource_keys={"production_config"},
-    retry_policy=dg.RetryPolicy(max_retries=1, delay=60),
-    tags={"root4duckdb/pool": "catalog-maintenance"},
-)
-def compact_committed_snapshot(context: dg.OpExecutionContext, commit_status: dict) -> dict:
-    config = context.resources.production_config
-    paths = artifact_paths(config)
-    if config["iceberg"]["enabled"]:
-        compact(config, paths)
-        status_path = Path(paths["compact_status"])
-        status = json.loads(status_path.read_text(encoding="utf-8")) if status_path.is_file() else {
-            "state": "succeeded"
-        }
-    else:
-        status = {"state": "skipped", "reason": "iceberg.disabled"}
-    context.add_output_metadata({"state": str(status.get("state", "unknown"))})
-    return status
-
-
-@dg.op(required_resource_keys={"production_config"})
-def cleanup_stale_staging(context: dg.OpExecutionContext, compact_status: dict) -> dict:
-    config = context.resources.production_config
-    paths = artifact_paths(config)
-    delete = bool(config.get("dagster", {}).get("cleanup_orphans", False))
-    cleanup(config, paths, delete=delete)
-    report = json.loads(Path(paths["cleanup_status"]).read_text(encoding="utf-8"))
-    context.add_output_metadata({
-        "delete_enabled": delete,
-        "removed_count": len(report.get("removed", [])),
-        "kept_count": len(report.get("kept", [])),
-    })
-    return report
-
-
 @dg.job(resource_defs={"production_config": production_config}, executor_def=dg.multiprocess_executor)
 def root4duckdb_production_job():
     chunks = discover_and_plan().map(index_chunk)
-    validated = validate_all_chunks(chunks.collect())
-    committed = single_iceberg_commit(validated)
-    compacted = compact_committed_snapshot(committed)
-    cleanup_stale_staging(compacted)
+    validate_all_chunks(chunks.collect())
 
 
 defs = dg.Definitions(jobs=[root4duckdb_production_job])

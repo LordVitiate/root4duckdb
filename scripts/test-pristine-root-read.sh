@@ -120,6 +120,50 @@ FROM root_describe(
     '$WORK_DIR/data/a.root', '/TestEvent',
     dictionary := '$WORK_DIR/build/libTestEvent.so'
 );
+
+SELECT count(*) = 5 AND count(DISTINCT path) = 5 AS physical_trees_ok
+FROM root_describe('$WORK_DIR/data/browser.root', '/') WHERE kind='TREE';
+
+SELECT count(*) = 3 AND count(*) FILTER (WHERE kind = 'CONTAINER') = 3 AS clones_browse_ok
+FROM root_describe('$WORK_DIR/data/browser.root', '/spdsim');
+
+SELECT count(DISTINCT path) = 3 AND bool_and(root_type LIKE 'TClonesArray<%') AS clones_types_ok
+FROM root_describe('$WORK_DIR/data/browser.root', '/spdsim');
+
+SELECT count(*) = 4 AND count(DISTINCT path) = 4 AS physical_paths_ok
+FROM read_root('$WORK_DIR/data/browser.root')
+WHERE path IN ('/spdsim/MCParticles','/spdsim/MCTracks','/spdsim/MCVertices','/auxiliary/event_id');
+
+SELECT count(*) = 1 AND max(kind) = 'PRIMITIVE' AS physical_leaf_ok
+FROM root_describe('$WORK_DIR/data/browser.root', '/auxiliary') WHERE path='/auxiliary/event_id';
+
+SELECT count(*) = 2 AND count(DISTINCT name) = 2 AS nested_physical_browse_ok
+FROM root_describe('$WORK_DIR/data/a.root', '/Events/TestEvent/point');
+
+SELECT count(*) = 3 AND sum(u) = 6 AS class_tree_serialized_ok
+FROM read_root('$WORK_DIR/data/class_collision.root',
+    dictionary := '$WORK_DIR/build/libTestEvent.so',
+    path_prefix := '/TestEvent/vecHit', reader_mode := 'serialized');
+
+SELECT count(*) = 3 AND sum(u) = 6 AS class_tree_object_ok
+FROM read_root('$WORK_DIR/data/class_collision.root',
+    dictionary := '$WORK_DIR/build/libTestEvent.so',
+    path_prefix := '/TestEvent/vecHit', reader_mode := 'object');
+
+SELECT count(*) = 4099 AND min(u) = 0 AND max(u) = 4098 AS class_tree_paged_ok
+FROM read_root('$WORK_DIR/data/class_collision_paged.root',
+    dictionary := '$WORK_DIR/build/libTestEvent.so',
+    path_prefix := '/TestEvent/vecHit', reader_mode := 'serialized');
+
+SELECT count(*) = 1 AND sum(run) = 42 AS split_parent_ok
+FROM read_root('$WORK_DIR/data/physical_split.root',
+    dictionary := '$WORK_DIR/build/libTestEvent.so',
+    path_prefix := '/spdsim/MCEvent', reader_mode := 'serialized');
+
+SELECT count(*) = 3 AND sum(vertex) = 6 AS split_fixed_array_ok
+FROM read_root('$WORK_DIR/data/physical_split.root',
+    dictionary := '$WORK_DIR/build/libTestEvent.so',
+    path_prefix := '/spdsim/MCTracks/vertex', reader_mode := 'serialized');
 SQL
 
     if clean timeout 120 "$DUCKDB" -unsigned -csv -noheader :memory: \
@@ -130,16 +174,16 @@ SQL
     fi
 
     successes="$(grep -cx 'true' "$log" || true)"
-    [[ "$successes" == 5 ]] ||
-        fail "Expected 5 true results for threads=$workers, got $successes"
+    [[ "$successes" == 16 ]] ||
+        fail "Expected 16 true results for threads=$workers, got $successes"
 
     if grep -Eq 'fatal error:|Fatal in <|undefined symbol:|GLIBCXX_|CheckABICompatibility|Possible C\+\+ standard library mismatch' "$log"; then
         fail "ROOT/Cling/ABI diagnostic emitted with threads=$workers"
     fi
 
-    echo "[OK] All five ROOT SQL checks passed without environment setup at threads=$workers"
+    echo "[OK] All sixteen ROOT SQL checks passed without environment setup at threads=$workers"
 done
 
 echo
-echo '[OK] Pristine DuckDB + system ROOT: 10/10 real ROOT SQL checks passed'
+echo '[OK] Pristine DuckDB + system ROOT: 32/32 real ROOT SQL checks passed'
 echo "[INFO] Fixtures and logs: $WORK_DIR"

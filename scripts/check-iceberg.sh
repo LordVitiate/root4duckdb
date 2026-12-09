@@ -35,6 +35,17 @@ done
     exit 1
 }
 
+expected_patch="$(python3 "$PROJECT_DIR/scripts/patch-iceberg-reader.py" --hash)"
+grep -Fxq "ICEBERG_READER_PATCH=$expected_patch" "$PREFIX/.root4duckdb-shared-install" || {
+    echo "[ERROR] Iceberg reader patch is missing or outdated. Run ./build-iceberg.sh (without --clean)." >&2
+    exit 1
+}
+
+grep -Fxq "ICEBERG_ZSTD=ON" "$PREFIX/.root4duckdb-shared-install" || {
+    echo "[ERROR] Iceberg ZSTD support is not configured. Run ./build-iceberg.sh (without --clean)." >&2
+    exit 1
+}
+
 [[ -f "$PREFIX/include/iceberg/table.h" ]] || {
     echo "[ERROR] Missing Iceberg headers below $PREFIX" >&2
     exit 1

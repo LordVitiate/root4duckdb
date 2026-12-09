@@ -28,10 +28,23 @@ CXX="$(sed -n 's/^CMAKE_CXX_COMPILER:[^=]*=//p' "$CACHE" | head -1)"
 
 LIBSTDCPP="$($CXX -print-file-name=libstdc++.so.6)"
 LIBGCC="$($CXX -print-file-name=libgcc_s.so.1)"
-RUNTIME_PATH="$(dirname "$LIBSTDCPP"):$(dirname "$LIBGCC")"
+FAST_ZLIB="$PROJECT_DIR/.deps/zlib-ng/lib"
+[[ -f "$FAST_ZLIB/libz.so.1" ]] || { echo '[ERROR] Missing zlib-ng: run bash scripts/build-root-zlib-ng.sh' >&2; exit 1; }
+RUNTIME_PATH="$FAST_ZLIB:$(dirname "$LIBSTDCPP"):$(dirname "$LIBGCC")"
 if command -v root-config >/dev/null 2>&1; then
-    RUNTIME_PATH="$(root-config --libdir):$RUNTIME_PATH"
+    RUNTIME_PATH="$FAST_ZLIB:$(root-config --libdir):$(dirname "$LIBSTDCPP"):$(dirname "$LIBGCC")"
 fi
 export LD_LIBRARY_PATH="$RUNTIME_PATH:$ROOT4DUCKDB_ICEBERG_PREFIX/lib:$ROOT4DUCKDB_ICEBERG_PREFIX/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
+if command -v root-config >/dev/null 2>&1; then
+    ROOT_RIO="$(root-config --libdir)/libRIO.so"
+    if [[ -f "$ROOT_RIO" ]]; then
+        ROOT_LIBS="$(ldd "$ROOT_RIO" 2>&1)" || { echo '[ERROR] Cannot resolve ROOT I/O libraries' >&2; exit 1; }
+        if [[ "$ROOT_LIBS" != *"$FAST_ZLIB/libz.so.1"* || "$ROOT_LIBS" == *"not found"* ]]; then
+            echo '[ERROR] ROOT does not resolve the project zlib-ng library cleanly' >&2
+            exit 1
+        fi
+    fi
+fi
 
 exec "$DUCKDB" "$@"

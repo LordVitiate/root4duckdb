@@ -10,6 +10,22 @@ SELECT count(*) FROM duckdb_functions() WHERE function_name='root_iceberg_catalo
 
 query I
 SELECT count(*) FROM duckdb_settings()
-WHERE name IN ('root_max_in_flight_files','root_memory_limit');
+WHERE name='root_max_in_flight_files';
 ----
-2
+1
+
+query I
+SELECT count(*) FROM duckdb_settings()
+WHERE name='root_memory_limit';
+----
+0
+
+statement error
+SELECT * FROM root_build_index('missing.root','Events','/TestEvent/value','unused',catalog_mode:='tables');
+----
+Only native Iceberg publication
+
+statement error
+SELECT * FROM read_root_dataset('missing-current.json','/TestEvent/value');
+----
+Not a native ROOT Iceberg catalog

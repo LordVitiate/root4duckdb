@@ -11,9 +11,26 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 PROD = ROOT / "scripts/production"
+sys.path.insert(0, str(ROOT / 'scripts'))
+from validation.performance_checks import inline_candidates
 
 
 class ControlPlaneTests(unittest.TestCase):
+    def test_inline_review_is_advisory_and_ignores_comments(self) -> None:
+        source = '''
+size_t Result::size() const { return rows.size(); }
+void Executor::Execute() { work(); return; }
+return std::all_of(values, [](int v) { return v > 0; });
+// __forceinline
+const char* text = "always_inline";
+__attribute__((always_inline)) int fast() { return 1; }
+'''
+        findings = inline_candidates(source, Path('src/reader/result.cpp'))
+        self.assertEqual(len(findings), 2)
+        self.assertIn('Result::size', findings[0])
+        self.assertIn('forced inline', findings[1])
+        self.assertEqual(len(inline_candidates(source, Path('include/result.hpp'))), 1)
+
     def run_ok(self, *args: str, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
         return subprocess.run([sys.executable, *args], cwd=cwd or ROOT, check=True, text=True,
                               capture_output=True)
@@ -183,7 +200,7 @@ class ControlPlaneTests(unittest.TestCase):
                 args=dict(zip(sys.argv[1::2],sys.argv[2::2]))
                 out=pathlib.Path(args['--output-root'])/args['--chunk-id']; out.mkdir(parents=True,exist_ok=True)
                 plan=json.load(open(args['--plan']))
-                (out/'_SUCCESS.json').write_text(json.dumps({'state':'succeeded','chunk_id':args['--chunk-id'],
+                (out/'checkpoint.json').write_text(json.dumps({'state':'succeeded','chunk_id':args['--chunk-id'],
                     'plan_fingerprint':plan['fingerprint']}))
             """))
             worker.chmod(0o755)
@@ -200,8 +217,8 @@ class ControlPlaneTests(unittest.TestCase):
         self.assertIn("DynamicOut", text)
         self.assertIn("discover_and_plan().map(index_chunk)", text)
         self.assertIn("validate_all_chunks(chunks.collect())", text)
-        self.assertIn("single_iceberg_commit", text)
-        self.assertIn("compact_committed_snapshot", text)
+        self.assertNotIn("single_iceberg_commit", text)
+        self.assertNotIn("compact_committed_snapshot", text)
         self.assertIn('{"valid", "validated", "succeeded"}', text)
         self.assertIn("execution_backend", (ROOT / "scripts/production/pipeline_config.py").read_text())
         runner = (ROOT / "scripts/production/run_pipeline.py").read_text()

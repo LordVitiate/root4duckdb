@@ -1,6 +1,8 @@
 set(ROOT4DUCKDB_ICEBERG_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/root_iceberg_common.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/root_iceberg_publish.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/root_iceberg_partition.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/root_iceberg_catalog.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/root_iceberg_scan.cpp
 )
 list(APPEND ROOT4DUCKDB_SOURCES ${ROOT4DUCKDB_ICEBERG_SOURCES})

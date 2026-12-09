@@ -19,6 +19,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: python3 -u scripts/test-normalize-root-needed.py
+      - name: Test / ROOT index schema contract
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 -Iinclude src/index/root_index_schema.cpp test/production/test_root_index_schema.cpp -o "$RUNNER_TEMP/test-root-index-schema"
+          "$RUNNER_TEMP/test-root-index-schema"
+      - name: Test / ROOT source identity
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 -Iinclude src/core/root_file_metadata.cpp test/production/test_root_source_identity.cpp -o "$RUNNER_TEMP/test-root-source-identity"
+          "$RUNNER_TEMP/test-root-source-identity"
 
   linux:
     needs: dependency_preflight

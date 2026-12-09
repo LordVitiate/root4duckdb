@@ -1,6 +1,7 @@
 #include "root4duckdb/core/root_headers.hpp"
 
 #include "root4duckdb/reader/root_branch_projection.hpp"
+#include "root4duckdb/reader/root_basket_prefetch.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -8,6 +9,16 @@
 
 namespace duckdb::rootlake
 {
+
+bool SupportsRootAsyncPrefetch(const TFile* file)
+{
+    if (!file)
+    {
+        return false;
+    }
+    const std::string type = file->ClassName();
+    return type == "TNetXNGFile" || type == "TNetFile" || type == "TWebFile";
+}
 
 BranchProjectionResult ApplyBranchProjection(TTree* tree, const std::vector<TBranch*>& input, uint64_t cache_bytes,
                                              uint64_t entry_begin, uint64_t entry_end)
@@ -68,6 +79,7 @@ BranchProjectionResult ApplyBranchProjection(TTree* tree, const std::vector<TBra
             tree->SetCacheEntryRange(static_cast<Long64_t>(begin), static_cast<Long64_t>(end));
         }
         tree->StopCacheLearningPhase();
+        RootBasketPrefetchQueue::EnableSequentialCache(tree);
     }
     result.applied = true;
     return result;
@@ -82,11 +94,18 @@ void EnableAllBranches(TTree* tree, uint64_t cache_bytes)
     tree->SetBranchStatus("*", 1);
     const auto cache_size = static_cast<Long64_t>(
         std::min<uint64_t>(cache_bytes, static_cast<uint64_t>(std::numeric_limits<Long64_t>::max())));
-    tree->SetCacheSize(0);
-    if (cache_size)
+    if (!cache_size)
     {
-        tree->SetCacheSize(cache_size);
+        auto* file = tree->GetCurrentFile();
+        if (file && dynamic_cast<TTreeCache*>(file->GetCacheRead(tree)))
+        {
+            tree->SetCacheSize(0);
+        }
+        return;
     }
+    tree->SetCacheSize(0);
+    tree->SetCacheSize(cache_size);
+    RootBasketPrefetchQueue::EnableSequentialCache(tree);
 }
 
 } // namespace duckdb::rootlake

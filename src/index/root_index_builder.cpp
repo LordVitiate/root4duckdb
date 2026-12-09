@@ -1,229 +1,30 @@
+#include "root4duckdb/reader/root_entry_reader.hpp"
 #include "root4duckdb/index/root_index_builder.hpp"
 
-#include "root4duckdb/index/root_bloom.hpp"
+#include "root4duckdb/index/root_index_path_plan.hpp"
 #include "root4duckdb/reader/root_branch_projection.hpp"
+#include "root4duckdb/reader/root_basket_prefetch.hpp"
 #include "root4duckdb/core/root_lake_common.hpp"
+#include "root4duckdb/core/root_diagnostics.hpp"
 #include "root4duckdb/core/root_file_opener.hpp"
 #include "root4duckdb/reader/root_path_reader.hpp"
+#include "root4duckdb/reader/root_branch_resolver.hpp"
+#include "root4duckdb/reader/root_physical_basket.hpp"
 #include "root4duckdb/serialized/root_serialized_basket_cache.hpp"
 #include "root4duckdb/core/root_headers.hpp"
 
 #include <algorithm>
-#include <cmath>
+#include <chrono>
+#include <cstdio>
 #include <limits>
 #include <memory>
+#include <set>
 #include "root4duckdb/core/root_file_metadata.hpp"
 #include <unordered_map>
 #include <utility>
 
 namespace duckdb::rootlake
 {
-namespace
-{
-
-void WriteSchemaRows(RootFileIndexMetadata& metadata, const std::string& schema_id, const std::string& column_id,
-                     const std::string& logical_path, const ParsedPath& path, const std::vector<PathLevel>& levels)
-{
-    const std::string access_plan_id = Hex64(FNV1a64(logical_path, FNV1a64(schema_id)) ^ 0x9F6ABC31ULL);
-    const auto leaf_type = PrimitiveBaseType(levels.back().type);
-    RootSchemaMetadataRow schema;
-    schema.index_version = ROOT_LAKE_INDEX_VERSION;
-    schema.schema_id = schema_id;
-    schema.column_id = column_id;
-    schema.logical_path = logical_path;
-    schema.root_class = path.root_class;
-    schema.root_type = leaf_type;
-    schema.duckdb_type = RootTypeToLogicalType(leaf_type).ToString();
-    schema.access_plan_id = access_plan_id;
-    schema.index_signature = IndexSignature(levels);
-    schema.container_depth = static_cast<uint32_t>(IndexDepth(levels));
-    metadata.schemas.push_back(std::move(schema));
-    for (idx_t i = 0; i < levels.size(); ++i)
-    {
-        const auto& level = levels[i];
-        RootAccessMetadataRow access;
-        access.index_version = ROOT_LAKE_INDEX_VERSION;
-        access.access_plan_id = access_plan_id;
-        access.level_no = static_cast<uint32_t>(i);
-        access.field_name = level.name;
-        access.root_type = level.type;
-        access.offset_in_parent = level.offset_in_parent;
-        access.cumulative_offset = level.cumulative_offset;
-        access.is_pointer = level.is_pointer;
-        access.is_container = level.is_container;
-        access.is_primitive = level.is_primitive;
-        access.is_string = level.is_string;
-        access.is_fixed_array = level.is_fixed_array;
-        access.array_rank = static_cast<uint32_t>(level.array_dimensions.size());
-        access.array_length = level.fixed_array_length;
-        access.array_dimensions = ArrayDimensionsText(level.array_dimensions);
-        access.element_size = level.element_size;
-        metadata.access.push_back(std::move(access));
-    }
-}
-
-struct BasketAccumulator
-{
-    BasketAccumulator(uint32_t bloom_bytes, double bloom_fpr, uint32_t id)
-        : basket_id(id), bloom(bloom_bytes, bloom_fpr)
-    {
-    }
-    void Add(const RootPrimitiveValue& value, bool statistics_enabled)
-    {
-        ++value_count;
-        if (!statistics_enabled)
-        {
-            return;
-        }
-        const double number = value.AsDouble();
-        if (std::isnan(number))
-        {
-            ++nan_count;
-            return;
-        }
-        if (std::isinf(number))
-        {
-            if (number > 0)
-            {
-                ++pos_inf_count;
-            }
-            else
-            {
-                ++neg_inf_count;
-            }
-            return;
-        }
-        min_value = std::min(min_value, number);
-        max_value = std::max(max_value, number);
-        bloom.Add(number);
-        ++finite_count;
-    }
-    uint32_t basket_id = 0;
-    uint64_t entry_begin = 0;
-    uint64_t entry_end = 0;
-    uint64_t physical_offset = 0;
-    uint32_t key_length = 0;
-    uint32_t compressed_size = 0;
-    uint32_t uncompressed_size = 0;
-    uint64_t value_count = 0;
-    uint64_t null_count = 0;
-    uint64_t nan_count = 0;
-    uint64_t pos_inf_count = 0;
-    uint64_t neg_inf_count = 0;
-    uint64_t finite_count = 0;
-    double min_value = std::numeric_limits<double>::infinity();
-    double max_value = -std::numeric_limits<double>::infinity();
-    RootBloomBuilder bloom;
-};
-
-struct IndexedPathPlan
-{
-    std::string logical_path;
-    RootPathReader reader;
-    std::string schema_id;
-    std::string column_id;
-    std::vector<BasketAccumulator> baskets;
-    idx_t active_basket = 0;
-    bool statistics_double_safe = true;
-};
-
-void ApplyRootBasketMetadata(BasketAccumulator& basket, TBasket* root_basket)
-{
-    if (!root_basket)
-    {
-        return;
-    }
-    basket.key_length = static_cast<uint32_t>(std::max(0, root_basket->GetKeylen()));
-    basket.uncompressed_size = static_cast<uint32_t>(std::max(0, root_basket->GetObjlen()));
-    if (!basket.compressed_size)
-    {
-        basket.compressed_size = static_cast<uint32_t>(std::max(0, root_basket->GetNbytes()));
-    }
-    if (!basket.physical_offset)
-    {
-        basket.physical_offset = static_cast<uint64_t>(std::max<Long64_t>(0, root_basket->GetSeekKey()));
-    }
-}
-
-void ApplySerializedBasketMetadata(BasketAccumulator& basket, const SerializedBasketInfo& info)
-{
-    if (info.basket_number != static_cast<int32_t>(basket.basket_id))
-    {
-        return;
-    }
-    basket.key_length = info.key_length;
-    basket.uncompressed_size = info.uncompressed_size;
-    if (!basket.compressed_size)
-    {
-        basket.compressed_size = info.compressed_size;
-    }
-    if (!basket.physical_offset)
-    {
-        basket.physical_offset = info.physical_offset;
-    }
-}
-
-IndexedPathPlan PreparePath(const RootIndexBuildOptions& options, TTree* tree, TBranch* object_branch,
-                            TClass* root_class, uint64_t total_entries, const std::string& logical_path)
-{
-    IndexedPathPlan plan;
-    plan.logical_path = logical_path;
-    auto parsed = ParsePath(logical_path);
-    auto levels = PathResolver::Resolve(root_class, parsed.fields);
-    if (!levels.back().is_primitive)
-    {
-        throw NotImplementedException("Indexed ROOT paths require a primitive numeric leaf; "
-                                      "unsupported leaf type for " +
-                                      logical_path + ": " + levels.back().type);
-    }
-    plan.statistics_double_safe = IsLosslessDoubleBackedType(levels.back().type);
-    plan.schema_id = SchemaFingerprint(parsed.root_class, levels);
-    plan.column_id = ColumnId(plan.schema_id, logical_path);
-    plan.reader.Resolve(tree, object_branch, root_class, std::move(parsed), std::move(levels));
-    auto* physical_branch = plan.reader.PhysicalBranch();
-    if (!physical_branch)
-    {
-        throw InvalidInputException("No persistent branch can provide entry ranges for " + logical_path);
-    }
-    const int basket_count = physical_branch->GetWriteBasket() + 1;
-    auto* basket_entries = physical_branch->GetBasketEntry();
-    auto* basket_bytes = physical_branch->GetBasketBytes();
-    if (basket_count <= 0 || !basket_entries)
-    {
-        throw InvalidInputException("Physical branch has no persistent baskets: " +
-                                    std::string(physical_branch->GetName()));
-    }
-    plan.baskets.reserve(static_cast<idx_t>(basket_count));
-    for (int basket_id = 0; basket_id < basket_count; ++basket_id)
-    {
-        const uint64_t entry_begin = static_cast<uint64_t>(basket_entries[basket_id]);
-        uint64_t entry_end =
-            basket_id + 1 < basket_count ? static_cast<uint64_t>(basket_entries[basket_id + 1]) : total_entries;
-        entry_end = std::min(entry_end, total_entries);
-        if (entry_begin >= entry_end)
-        {
-            continue;
-        }
-        plan.baskets.emplace_back(options.bloom_bytes, options.bloom_false_positive_rate,
-                                  static_cast<uint32_t>(basket_id));
-        auto& basket = plan.baskets.back();
-        basket.entry_begin = entry_begin;
-        basket.entry_end = entry_end;
-        const auto basket_seek = physical_branch->GetBasketSeek(basket_id);
-        basket.physical_offset = basket_seek > 0 ? static_cast<uint64_t>(basket_seek) : 0;
-        basket.compressed_size = basket_bytes ? static_cast<uint32_t>(std::max(0, basket_bytes[basket_id])) : 0;
-        const bool serialized_metadata =
-            options.root_access.reader_mode != RootReaderMode::OBJECT && plan.reader.SerializedPlan().Supported();
-        if (!serialized_metadata)
-        {
-            ApplyRootBasketMetadata(basket, physical_branch->GetBasket(basket_id));
-            physical_branch->DropBaskets();
-        }
-    }
-    return plan;
-}
-
-} // namespace
 
 RootIndexFilePlan InspectRootIndexFile(const RootIndexBuildOptions& options, const std::string& path)
 {
@@ -231,19 +32,24 @@ RootIndexFilePlan InspectRootIndexFile(const RootIndexBuildOptions& options, con
     plan.path = path;
     try
     {
+        plan.identity = ReadRootSourceIdentity(path);
+        if (!plan.identity.available && path.find("://") == std::string::npos)
+        {
+            throw IOException("Cannot identify ROOT source before index build: " + path);
+        }
         auto opened = OpenRootFile(path);
         if (!opened)
         {
             throw IOException("Failed to open ROOT file: " + path + ": " + opened.error);
         }
         auto file = std::move(opened.file);
-        const auto parsed = ParsePath(options.logical_paths.front());
-        auto* tree = FindTree(file.get(), options.tree_name, parsed.root_class);
-        if (!tree)
+        auto* tree = ResolveRootPath(*file, options.logical_paths.front(), options.tree_name).tree;
+        const auto entries = tree->GetEntries();
+        if (entries < 0 || ReadRootSourceIdentity(path) != plan.identity)
         {
-            throw InvalidInputException("No TTree found");
+            throw IOException("ROOT source changed during index preflight: " + path);
         }
-        plan.entries = static_cast<uint64_t>(tree->GetEntries());
+        plan.entries = static_cast<uint64_t>(entries);
     }
     catch (const std::exception& exception)
     {
@@ -258,38 +64,56 @@ RootIndexFileBuilder::RootIndexFileBuilder(const RootIndexBuildOptions& options_
 {
 }
 
-RootIndexBuildStatus RootIndexFileBuilder::Build(const std::string& root_path, uint64_t event_base,
+RootIndexBuildStatus RootIndexFileBuilder::Build(ClientContext& context, const RootIndexFilePlan& plan,
                                                  RootFileIndexMetadata& metadata,
                                                  std::set<std::string>& written_columns) const
 {
+    const auto& root_path = plan.path;
+    const auto event_base = plan.event_base;
     RootIndexBuildStatus status;
     status.file_path = root_path;
+    const bool detail_timing = RootDiagnosticEnabled("ROOT4DUCKDB_INDEX_DETAIL_TIMING");
+    const auto wall_started = std::chrono::steady_clock::now();
+    const auto cpu_started = detail_timing ? RootDiagnosticThreadCpuSeconds() : 0;
+    RootDiagnosticStage scan_timing, basket_timing, statistics_timing;
+    uint64_t prefetch_baskets = 0, prefetch_bytes = 0;
+    uint64_t shared_basket_loads = 0;
     try
     {
+        if (ReadRootSourceIdentity(root_path) != plan.identity)
+        {
+            throw IOException("ROOT source changed after index preflight: " + root_path);
+        }
         auto opened = OpenRootFile(root_path);
         if (!opened)
         {
             throw IOException("Failed to open ROOT file: " + root_path + ": " + opened.error);
         }
         auto file = std::move(opened.file);
-        const auto root_path_spec = ParsePath(options.logical_paths.front());
+        const auto first = ResolveRootPath(*file, options.logical_paths.front(), options.tree_name);
         RootObjectReader object_reader;
-        object_reader.Bind(file.get(), options.tree_name, root_path_spec.root_class,
-                           options.root_access.dictionary_cleanup_mode);
-        auto* tree = object_reader.Tree();
-        auto* object_branch = object_reader.ObjectBranch();
-        auto* root_class = object_reader.RootClass();
-        const uint64_t total_entries = static_cast<uint64_t>(tree->GetEntries());
+        if (first.root_class)
+        {
+            object_reader.Bind(*file, options.tree_name, first.path.root_class,
+                               options.root_access.dictionary_cleanup_mode);
+        }
+        auto* tree = first.tree;
+        const auto entries = tree->GetEntries();
+        if (entries < 0 || static_cast<uint64_t>(entries) != plan.entries)
+        {
+            throw IOException("ROOT source entry count changed after index preflight: " + root_path);
+        }
+        const uint64_t total_entries = static_cast<uint64_t>(entries);
         status.entries = total_entries;
-        const uint64_t file_size = LocalFileSize(root_path);
-        const int64_t mtime_ns = LocalMtimeNS(root_path);
+        const uint64_t file_size = plan.identity.size;
+        const int64_t mtime_ns = plan.identity.mtime_ns;
         const auto file_id = FileId(root_path, file_size, mtime_ns);
         status.file_id = file_id;
-        std::vector<IndexedPathPlan> paths;
+        std::vector<RootIndexPathPlan> paths;
         paths.reserve(options.logical_paths.size());
         for (const auto& logical_path : options.logical_paths)
         {
-            paths.push_back(PreparePath(options, tree, object_branch, root_class, total_entries, logical_path));
+            paths.push_back(PrepareRootIndexPath(options, *file, total_entries, logical_path));
         }
         std::vector<TBranch*> projected_branches;
         bool projection_safe = true;
@@ -298,12 +122,19 @@ RootIndexBuildStatus RootIndexFileBuilder::Build(const std::string& root_path, u
             projected_branches.push_back(path.reader.PhysicalBranch());
             projection_safe = projection_safe && path.reader.PhysicalMode() == "ancestor";
         }
+        const bool async_prefetch = SupportsRootAsyncPrefetch(file.get());
+        const uint64_t tree_cache_bytes = async_prefetch ? 0 : options.root_access.tree_cache_bytes;
         const auto projection =
-            projection_safe ? ApplyBranchProjection(tree, projected_branches, options.root_access.tree_cache_bytes)
+            projection_safe ? ApplyBranchProjection(tree, projected_branches, tree_cache_bytes)
                             : BranchProjectionResult{};
         if (!projection.applied)
         {
-            EnableAllBranches(tree, options.root_access.tree_cache_bytes);
+            EnableAllBranches(tree, tree_cache_bytes);
+        }
+        std::unique_ptr<RootIoDiagnostic> root_io;
+        if (RootDiagnosticEnabled("ROOT4DUCKDB_ROOT_IO_TIMING"))
+        {
+            root_io = std::make_unique<RootIoDiagnostic>("index", tree, root_path);
         }
         uint64_t serialized_path_count = 0;
         uint64_t fallback_path_count = 0;
@@ -317,6 +148,7 @@ RootIndexBuildStatus RootIndexFileBuilder::Build(const std::string& root_path, u
                 path.reader.AttachSharedBasketCache(physical_caches);
             }
             auto reader_options = options.root_access;
+            reader_options.tree_cache_bytes = tree_cache_bytes;
             const auto started = path.reader.StartSerialized(std::move(reader_options));
             if (started.SerializedActive())
             {
@@ -327,62 +159,72 @@ RootIndexBuildStatus RootIndexFileBuilder::Build(const std::string& root_path, u
                 ++fallback_path_count;
             }
         }
-        std::vector<RootPrimitiveValue> values;
+        RootBasketPrefetchQueue prefetch(file.get(), tree);
+        prefetch.StartEntries(0, total_entries, projected_branches);
+        std::vector<RootNumericBuffer> path_values(paths.size());
         std::vector<int32_t> indices;
         RootEntryReader object_entry(object_reader);
-        for (uint64_t entry = 0; entry < total_entries; ++entry)
         {
-            object_entry.Begin(entry);
-            for (auto& path : paths)
+            RootDiagnosticScope timing(detail_timing ? &scan_timing : nullptr);
+            for (uint64_t entry = 0; entry < total_entries; ++entry)
             {
-                while (path.active_basket < path.baskets.size() && entry >= path.baskets[path.active_basket].entry_end)
+                if (entry % STANDARD_VECTOR_SIZE == 0 && context.IsInterrupted())
                 {
-                    ++path.active_basket;
+                    throw InterruptException();
                 }
-                if (path.active_basket >= path.baskets.size())
+                prefetch.AdvanceEntry(entry);
+                object_entry.Begin(entry);
+                for (size_t path_index = 0; path_index < paths.size(); ++path_index)
                 {
-                    continue;
-                }
-                auto& basket = path.baskets[path.active_basket];
-                if (entry < basket.entry_begin || entry >= basket.entry_end)
-                {
-                    continue;
-                }
-                values.clear();
-                indices.clear();
-                const auto started = path.reader.BeginNumericEntry(entry, object_entry, 0, values, indices);
-                if (started.fallback_activated)
-                {
-                    ++fallback_path_count;
-                }
-                SerializedBasketInfo basket_info;
-                if (path.reader.CurrentBasketInfo(basket_info))
-                {
-                    ApplySerializedBasketMetadata(basket, basket_info);
-                }
-                if (started.route == RootNumericEntryRoute::NONE)
-                {
-                    ++basket.null_count;
-                    continue;
-                }
-                if (started.route == RootNumericEntryRoute::SERIALIZED_VALUES)
-                {
-                    for (const auto& value : values)
+                    auto& path = paths[path_index];
+                    auto& values = path_values[path_index];
+                    while (path.active_basket < path.baskets.size() &&
+                           entry >= path.baskets[path.active_basket].entry_end)
                     {
-                        basket.Add(value, path.statistics_double_safe);
+                        ++path.active_basket;
                     }
-                }
-                else
-                {
-                    while (path.reader.ReadNumericPage(STANDARD_VECTOR_SIZE, values, indices) !=
-                           RootNumericPageSource::NONE)
+                    if (path.active_basket >= path.baskets.size())
                     {
-                        for (const auto& value : values)
+                        continue;
+                    }
+                    auto& basket = path.baskets[path.active_basket];
+                    if (entry < basket.entry_begin || entry >= basket.entry_end)
+                    {
+                        continue;
+                    }
+                    values.clear();
+                    indices.clear();
+                    const auto started =
+                        path.reader.BeginNumericEntry(entry, &object_entry, 0, values, indices, {false});
+                    if (started.fallback_activated)
+                    {
+                        ++fallback_path_count;
+                    }
+                    SerializedBasketInfo basket_info;
+                    if (path.reader.CurrentBasketInfo(basket_info))
+                    {
+                        ApplyRootIndexSerializedBasketMetadata(basket, basket_info);
+                    }
+                    if (started.route == RootNumericEntryRoute::NONE)
+                    {
+                        ++basket.null_count;
+                        continue;
+                    }
+                    if (started.route == RootNumericEntryRoute::SERIALIZED_VALUES)
+                    {
+                        RootDiagnosticScope statistics_scope(detail_timing ? &statistics_timing : nullptr);
+                        basket.Add(values, path.statistics_double_safe);
+                    }
+                    else
+                    {
+                        while (path.reader.ReadNumericPage(STANDARD_VECTOR_SIZE, values, indices, {false}) !=
+                               RootNumericPageSource::NONE)
                         {
-                            basket.Add(value, path.statistics_double_safe);
+                            RootDiagnosticScope statistics_scope(detail_timing ? &statistics_timing : nullptr);
+                            basket.Add(values, path.statistics_double_safe);
                         }
+                        path.reader.EndNumericPage();
                     }
-                    path.reader.EndNumericPage();
                 }
             }
         }
@@ -395,8 +237,26 @@ RootIndexBuildStatus RootIndexFileBuilder::Build(const std::string& root_path, u
                     continue;
                 }
                 auto* physical_branch = path.reader.PhysicalBranch();
-                ApplyRootBasketMetadata(basket, physical_branch->GetBasket(static_cast<int>(basket.basket_id)));
-                physical_branch->DropBaskets();
+                if (options.root_access.reader_mode != RootReaderMode::OBJECT &&
+                    path.reader.SerializedPlan().Supported())
+                {
+                    RootPhysicalBasket physical;
+                    std::string reason;
+                    if (!physical.Inspect(physical_branch, static_cast<int>(basket.basket_id), reason))
+                    {
+                        throw IOException("Failed to inspect serialized basket: " + reason);
+                    }
+                    basket.key_length = physical.Info().key_length;
+                    basket.uncompressed_size = physical.Info().uncompressed_size;
+                    basket.compressed_size = physical.Info().compressed_size;
+                    basket.physical_offset = physical.Info().physical_offset;
+                }
+                else
+                {
+                    ApplyRootIndexRootBasketMetadata(
+                        basket, physical_branch->GetBasket(static_cast<int>(basket.basket_id)));
+                    physical_branch->DropBaskets();
+                }
             }
         }
         std::vector<std::string> schema_ids;
@@ -405,8 +265,8 @@ RootIndexBuildStatus RootIndexFileBuilder::Build(const std::string& root_path, u
             schema_ids.push_back(path.schema_id);
             if (written_columns.insert(path.column_id).second)
             {
-                WriteSchemaRows(metadata, path.schema_id, path.column_id, path.logical_path, path.reader.Path(),
-                                path.reader.Levels());
+                WriteRootIndexSchemaRows(metadata, path.schema_id, path.column_id, path.logical_path,
+                                         path.reader.Path(), path.reader.Levels());
             }
             uint64_t flat_value_begin = 0;
             uint64_t total_values = 0;
@@ -453,6 +313,7 @@ RootIndexBuildStatus RootIndexFileBuilder::Build(const std::string& root_path, u
                 row.pos_inf_count = basket.pos_inf_count;
                 row.neg_inf_count = basket.neg_inf_count;
                 row.bloom_filter = path.statistics_double_safe ? basket.bloom.SerializeAndRelease() : std::string{};
+                row.section_map = std::move(basket.section_map);
                 metadata.baskets.push_back(std::move(row));
                 flat_value_begin += basket.value_count;
                 total_values += basket.value_count;
@@ -488,13 +349,25 @@ RootIndexBuildStatus RootIndexFileBuilder::Build(const std::string& root_path, u
             status.flattened_values += total_values;
             status.baskets += actual_baskets;
         }
+        prefetch_baskets = prefetch.PrefetchedBaskets();
+        prefetch_bytes = prefetch.PrefetchedBytes();
+        if (ReadRootSourceIdentity(root_path) != plan.identity)
+        {
+            throw IOException("ROOT source changed during index construction: " + root_path);
+        }
         status.schema_id = JoinStrings(schema_ids, ",");
         status.status = "OK";
-        uint64_t shared_basket_loads = 0;
         for (const auto& [branch, cache] : physical_caches)
         {
             (void)branch;
             shared_basket_loads += cache->LoadedBaskets();
+            if (detail_timing)
+            {
+                const auto& measured = cache->BasketLoadTiming();
+                basket_timing.wall_seconds += measured.wall_seconds;
+                basket_timing.cpu_seconds += measured.cpu_seconds;
+                basket_timing.calls += measured.calls;
+            }
         }
         status.message = "indexed " + std::to_string(paths.size()) +
                          " logical paths; serialized=" + std::to_string(serialized_path_count) +
@@ -502,10 +375,31 @@ RootIndexBuildStatus RootIndexFileBuilder::Build(const std::string& root_path, u
                          ", object_reads=" + std::to_string(object_entry.LoadCount()) +
                          ", shared_basket_loads=" + std::to_string(shared_basket_loads);
     }
+    catch (const InterruptException&)
+    {
+        throw;
+    }
     catch (const std::exception& exception)
     {
         status.status = "ERROR";
         status.message = exception.what();
+    }
+    if (detail_timing)
+    {
+        const auto wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - wall_started).count();
+        const auto cpu = RootDiagnosticThreadCpuSeconds() - cpu_started;
+        std::fprintf(stderr, "[ROOT4DUCKDB][INDEX_DETAIL] tid=%llu file_id=%s entries=%llu paths=%zu "
+                     "wall_s=%.3f cpu_s=%.3f scan_wall_s=%.3f scan_cpu_s=%.3f "
+                     "statistics_wall_s=%.3f statistics_cpu_s=%.3f "
+                     "basket_loads=%llu basket_wall_s=%.3f basket_cpu_s=%.3f "
+                     "prefetch_baskets=%llu prefetch_bytes=%llu status=%s\n",
+                     static_cast<unsigned long long>(RootDiagnosticTid()), status.file_id.c_str(),
+                     static_cast<unsigned long long>(status.entries), options.logical_paths.size(), wall, cpu,
+                     scan_timing.wall_seconds, scan_timing.cpu_seconds,
+                     statistics_timing.wall_seconds, statistics_timing.cpu_seconds,
+                     static_cast<unsigned long long>(basket_timing.calls), basket_timing.wall_seconds,
+                     basket_timing.cpu_seconds, static_cast<unsigned long long>(prefetch_baskets),
+                     static_cast<unsigned long long>(prefetch_bytes), status.status.c_str());
     }
     return status;
 }

@@ -6,5 +6,6 @@
 #include "root4duckdb/index/root_filter.hpp"
 #include "root4duckdb/index/root_index_builder.hpp"
 #include "root4duckdb/index/root_index_metadata.hpp"
+#include "root4duckdb/index/root_index_compaction.hpp"
 
 #endif

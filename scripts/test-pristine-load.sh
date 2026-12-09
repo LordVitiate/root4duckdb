@@ -56,11 +56,11 @@ env -i \
   timeout 45 \
   "$DUCKDB" -unsigned -csv -noheader -c "
       LOAD '$EXT';
-      SELECT count(DISTINCT function_name) = 6 AS registration_ok
+      SELECT count(DISTINCT function_name) = 5 AS registration_ok
       FROM duckdb_functions()
       WHERE function_name IN
         ('read_root','read_root_dataset','root_build_index',
-         'root_build_dataset_index','root_dataset_stats','root_iceberg_catalog');
+         'root_dataset_stats','root_iceberg_catalog');
   " 2>&1 | tee "$LOG"
 rc=${PIPESTATUS[0]}
 set -e
@@ -73,7 +73,7 @@ if grep -Eq "GLIBCXX_[0-9]+(\.[0-9]+)+[^[:cntrl:]]*not found" "$LOG"; then
 fi
 
 if ! grep -Fxq 'true' "$LOG"; then
-  echo '[FAIL] Expected registration_ok=true from all six SQL functions' >&2
+  echo '[FAIL] Expected registration_ok=true from all five SQL functions' >&2
   rc=1
 fi
 
@@ -87,7 +87,7 @@ fi
 echo
 echo "PRISTINE LOAD STATUS: $rc"
 if ((rc == 0)); then
-  echo '[OK] All six SQL functions load without runtime setup or ROOT/Cling diagnostics'
+  echo '[OK] All five SQL functions load without runtime setup or ROOT/Cling diagnostics'
 else
   echo '[BLOCKED] Pristine LOAD failed or ROOT/Cling emitted an error'
 fi

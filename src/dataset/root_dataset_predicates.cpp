@@ -1,4 +1,15 @@
-#include "root4duckdb/dataset/root_dataset_pruning.hpp"
+#include "root4duckdb/dataset/root_dataset_predicates.hpp"
+#include "root4duckdb/dataset/root_dataset_global_state.hpp"
+#include "root4duckdb/core/root_lake_common.hpp"
+#include "root4duckdb/index/root_bloom.hpp"
+
+#include <cmath>
+#include <iomanip>
+#include <limits>
+#include <optional>
+#include <sstream>
+#include <utility>
+#include <vector>
 
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"
@@ -420,26 +431,14 @@ bool FilterNeedsBloom(const TableFilter& filter)
 
 void MergeEventRangeIntoGlobal(DatasetGlobalState& global, const RootUnsignedFilterRange& range)
 {
-    if (!range.known)
-    {
-        return;
-    }
-    if (range.impossible)
-    {
-        global.has_event_range = true;
-        global.event_range_impossible = true;
-        return;
-    }
-    if (!global.has_event_range)
-    {
-        global.has_event_range = true;
-        global.event_lower = range.lower;
-        global.event_upper = range.upper;
-        return;
-    }
-    global.event_lower = std::max(global.event_lower, range.lower);
-    global.event_upper = std::min(global.event_upper, range.upper);
-    global.event_range_impossible = global.event_lower > global.event_upper;
+    const RootUnsignedFilterRange previous{global.has_event_range, global.event_range_impossible,
+                                           global.event_lower, global.event_upper, std::move(global.event_intervals)};
+    auto merged = IntersectRootUnsignedRanges(previous, range);
+    global.has_event_range = merged.known;
+    global.event_range_impossible = merged.impossible;
+    global.event_lower = merged.lower;
+    global.event_upper = merged.upper;
+    global.event_intervals = std::move(merged.entries);
 }
 
 static std::string ExactStringExpressionClause(const Expression& expr, const std::string& column_sql)

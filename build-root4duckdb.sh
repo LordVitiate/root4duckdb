@@ -5,8 +5,9 @@ PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 JOBS=14
 CLEAN=0
-RUN_TESTS=0
+RUN_TESTS=1
 PACKAGE_RELEASE=0
+INLINE_REPORT=OFF
 ROOT_PREFIX_ARG=""
 DUCKDB_VERSION="${DUCKDB_VERSION:-v2.0.0}"
 
@@ -22,7 +23,9 @@ Options:
   -j, --jobs N       Parallel build jobs (default: 14)
   --root PREFIX      ROOT installation prefix
   --clean            Remove build/release before building
-  --tests            Run SQL and native integration tests
+  --tests            Run SQL and native integration tests (default; requires pyiceberg[pyarrow]==0.10.0)
+  --no-tests         Skip full suite; retain mandatory build smoke tests
+  --inline-report    Report source candidates and compiler inlining decisions
   --package          Test and package publishable release assets
   -h, --help         Show this help
 USAGE
@@ -54,6 +57,14 @@ while (($#)); do
             RUN_TESTS=1
             shift
             ;;
+        --no-tests)
+            RUN_TESTS=0
+            shift
+            ;;
+        --inline-report)
+            INLINE_REPORT=ON
+            shift
+            ;;
         --package)
             PACKAGE_RELEASE=1
             RUN_TESTS=1
@@ -70,6 +81,8 @@ while (($#)); do
             ;;
     esac
 done
+
+if ((PACKAGE_RELEASE)); then RUN_TESTS=1; fi
 
 [[ "$JOBS" =~ ^[1-9][0-9]*$ ]] || {
     echo "[ERROR] --jobs must be a positive integer" >&2
@@ -427,6 +440,11 @@ for tool in cmake make python3 root-config; do
     }
 done
 
+if ((RUN_TESTS)); then
+    source "$PROJECT_DIR/scripts/lib/test-prerequisites.sh"
+    check_test_prerequisites
+fi
+
 [[ -x "${CC:-}" && -x "${CXX:-}" ]] || {
     echo "[ERROR] Iceberg environment does not contain usable CC/CXX" >&2
     exit 1
@@ -460,20 +478,31 @@ export LD_LIBRARY_PATH="$ROOT_LIBDIR:$ICEBERG_LIBRARY_PATH${LD_LIBRARY_PATH:+:$L
 
 CC_REAL="$(readlink -f "$CC")"
 CXX_REAL="$(readlink -f "$CXX")"
+COMPILER_RUNTIME="$(readlink -f "$("$CXX_REAL" -print-file-name=libstdc++.so.6)")"
+[[ -f "$COMPILER_RUNTIME" ]] || { echo "[ERROR] Compiler libstdc++ not found" >&2; exit 1; }
+export LD_LIBRARY_PATH="$(dirname "$COMPILER_RUNTIME"):$LD_LIBRARY_PATH"
 
 CMAKE_TOOLCHAIN_FLAGS="-DCMAKE_C_COMPILER=$CC_REAL"
 CMAKE_TOOLCHAIN_FLAGS+=" -DCMAKE_CXX_COMPILER=$CXX_REAL"
 CMAKE_DEPENDENCY_FLAGS="-DROOT4DUCKDB_ICEBERG_PREFIX=$ROOT4DUCKDB_ICEBERG_PREFIX"
 CMAKE_DEPENDENCY_FLAGS+=" -DROOT4DUCKDB_ROOT_CONFIG_EXECUTABLE=$ROOT_CONFIG_REAL"
 CMAKE_DEPENDENCY_FLAGS+=" -DROOT4DUCKDB_RUNTIME_BOOTSTRAP=ON"
+CMAKE_DEPENDENCY_FLAGS+=" -DROOT4DUCKDB_INLINE_REPORT=$INLINE_REPORT"
 
 export EXT_RELEASE_FLAGS="${EXT_RELEASE_FLAGS:-} $CMAKE_TOOLCHAIN_FLAGS $CMAKE_DEPENDENCY_FLAGS"
 export EXT_DEBUG_FLAGS="${EXT_DEBUG_FLAGS:-} $CMAKE_TOOLCHAIN_FLAGS $CMAKE_DEPENDENCY_FLAGS"
 
+bash "$PROJECT_DIR/scripts/build-root-zlib-ng.sh" "$JOBS"
+export LD_LIBRARY_PATH="$PROJECT_DIR/.deps/zlib-ng/lib:$LD_LIBRARY_PATH"
+
 echo "[0/6] Validating source package"
-python3 "$PROJECT_DIR/scripts/validate_project.py"
-"$PROJECT_DIR/scripts/test-serialized-codec.sh"
+if [[ "$INLINE_REPORT" == ON ]]; then
+    python3 "$PROJECT_DIR/scripts/validate_project.py" --performance
+else
+    python3 "$PROJECT_DIR/scripts/validate_project.py"
+fi
 check_root_abi
+"$PROJECT_DIR/scripts/test-serialized-codec.sh"
 
 # The dependency directories survive Git branch switches. Their mere presence
 # does not mean that the sources match this branch's DuckDB/API version.
@@ -578,7 +607,11 @@ LOADABLE_EXT="$BUILD_DIR/extension/root/root.duckdb_extension"
 echo "[4/6] Checking dynamic dependencies"
 
 if command -v ldd >/dev/null 2>&1; then
-    for artifact in "$DUCKDB_BIN" "$LOADABLE_EXT"; do
+    artifacts=("$DUCKDB_BIN" "$LOADABLE_EXT")
+    if [[ -x "$BUILD_DIR/duckdb_platform_binary" ]]; then
+        artifacts+=("$BUILD_DIR/duckdb_platform_binary")
+    fi
+    for artifact in "${artifacts[@]}"; do
         dependencies="$(ldd "$artifact")"
         missing="$(sed -n '/not found/p' <<<"$dependencies")"
 
@@ -642,24 +675,46 @@ echo "[5/6] Smoke testing loadable ROOT extension"
 # Explicitly LOAD the built extension and require all public functions.
 ROOT_EXTENSION_SQL="$(printf '%s' "$LOADABLE_EXT" | sed "s/'/''/g")"
 registered="$(
-    "$DUCKDB_BIN" -unsigned -bail -cmd "LOAD '$ROOT_EXTENSION_SQL';" \
+    timeout -k 5s 60s "$DUCKDB_BIN" -unsigned -bail -cmd "LOAD '$ROOT_EXTENSION_SQL';" \
         -csv -noheader :memory: -c "
             SELECT count(DISTINCT function_name)
             FROM duckdb_functions()
             WHERE function_name IN (
                 'read_root',
                 'root_build_index',
-                'root_build_dataset_index',
                 'read_root_dataset',
                 'root_dataset_stats',
                 'root_iceberg_catalog'
             );"
 )"
-if [[ "$registered" != "6" ]]; then
-    echo "[ERROR] ROOT loadable extension registered $registered/6 public functions" >&2
+if [[ "$registered" != "5" ]]; then
+    echo "[ERROR] ROOT loadable extension registered $registered/5 public functions" >&2
     exit 1
 fi
-echo "[OK] ROOT extension: 6/6 public functions registered"
+echo "[OK] ROOT extension: 5/5 public functions registered"
+
+(
+    smoke_dir="$(mktemp -d /tmp/root4duckdb-iceberg-smoke.XXXXXX)"
+    trap 'rm -rf "$smoke_dir"' EXIT
+    root -l -b -q "$PROJECT_DIR/test/fixtures/make_physical.C(\"$smoke_dir/test.root\")"
+    smoke_result="$(timeout -k 5s 60s "$DUCKDB_BIN" -unsigned -bail -csv -noheader :memory: <<SQL
+LOAD '$ROOT_EXTENSION_SQL';
+SET threads=1;
+SELECT CASE WHEN count(*)=1 THEN true ELSE error('Iceberg index publication failed') END
+FROM root_build_index('$smoke_dir/test.root','spdsim','/spdsim/MCTracks/fUniqueID','$smoke_dir/catalog',reader_mode:='serialized',catalog_mode:='sqlite',index_threads:=1) WHERE status='OK';
+SELECT CASE WHEN count(*)=1 AND bool_and(state='COMMITTED') THEN true ELSE error('Iceberg metadata scan failed') END
+FROM root_iceberg_metadata_scan('$smoke_dir/catalog','commits',0,[]::VARCHAR[],[]::VARCHAR[]);
+SELECT CASE WHEN string_agg(entry_id::VARCHAR||':'||MCTracks_idx::VARCHAR||':'||value::VARCHAR,';' ORDER BY entry_id,MCTracks_idx)='0:0:101;0:1:102;2:0:103' THEN true ELSE error('Iceberg indexed ROOT rows mismatch') END
+FROM read_root_dataset('$smoke_dir/catalog','/spdsim/MCTracks/fUniqueID',reader_mode:='serialized');
+SQL
+    )"
+    expected_smoke_result="$(printf 'true\ntrue\ntrue')"
+    if [[ "$smoke_result" != "$expected_smoke_result" ]]; then
+        printf '[ERROR] Unexpected Iceberg smoke result: %s\n' "$smoke_result" >&2
+        exit 1
+    fi
+)
+echo "[OK] Iceberg compressed metadata and indexed ROOT read"
 
 if ((RUN_TESTS)); then
     echo "[6/6] Running SQL and native integration tests"
@@ -668,10 +723,11 @@ if ((RUN_TESTS)); then
         test_release \
         OVERRIDE_GIT_DESCRIBE="$DUCKDB_VERSION"
 
-    DUCKDB_BIN="$DUCKDB_BIN" \
+    env -u LD_LIBRARY_PATH -u ROOT_LIBRARY_PATH \
+        DUCKDB_BIN="$DUCKDB_BIN" \
         "$PROJECT_DIR/scripts/run-integration-test.sh"
 else
-    echo "[6/6] Tests skipped (use --tests)"
+    echo "[6/6] Full tests explicitly skipped (--no-tests)"
 fi
 
 if ((PACKAGE_RELEASE)); then

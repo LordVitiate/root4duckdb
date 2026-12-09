@@ -15,11 +15,25 @@ void PartitionRootRowFilters(const TableFilterSet& filters, const std::vector<Co
         }
         const idx_t column = static_cast<idx_t>(scan_columns[position]);
         const RootFilterBinding binding{column, &item.Filter()};
-        auto& destination = RootIsSimpleConstantComparisonFilter(item.Filter()) && is_entry_scoped(column)
-                                ? entry_filters
-                                : element_filters;
+        auto& destination = is_entry_scoped(column) ? entry_filters : element_filters;
         destination.push_back(binding);
     }
+}
+
+template <typename ScanColumns, typename ResolveScalar>
+bool EvaluateRootScanFilters(ClientContext& context, RootFilterEvaluator& evaluator, const TableFilterSet& filters,
+                             const ScanColumns& scan_columns, ResolveScalar&& resolve)
+{
+    for (const auto& filter : filters)
+    {
+        const auto position = filter.GetIndex().GetIndex();
+        if (position < scan_columns.size() && !evaluator.Evaluate(context, filter.Filter(),
+                                                                  resolve(scan_columns[position])))
+        {
+            return false;
+        }
+    }
+    return true;
 }
 
 template <typename ResolveScalar>

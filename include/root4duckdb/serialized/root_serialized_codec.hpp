@@ -1,7 +1,8 @@
 #ifndef ROOT4DUCKDB_SERIALIZED_ROOT_SERIALIZED_CODEC_HPP
 #define ROOT4DUCKDB_SERIALIZED_ROOT_SERIALIZED_CODEC_HPP
 
-#include "root4duckdb/reader/root_primitive_value.hpp"
+#include "root4duckdb/reader/root_numeric_buffer.hpp"
+#include "root4duckdb/serialized/root_selection_span_set.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -47,26 +48,37 @@ struct SerializedEntryLayout
 bool DecodeSerializedVectorEntry(const uint8_t* bytes, size_t entry_size, const SerializedEntryLayout& layout,
                                  uint64_t max_values_per_entry, uint32_t& observed_memberwise_header,
                                  std::vector<double>& values, std::vector<int32_t>& flat_indices,
-                                 std::string& failure_reason, bool collect_indices = true);
+                                 std::string& failure_reason, bool collect_indices = true,
+                                 const SelectionSpanSet* selection = nullptr);
 bool DecodeSerializedVectorEntry(const uint8_t* bytes, size_t entry_size, const SerializedEntryLayout& layout,
                                  uint64_t max_values_per_entry, uint32_t& observed_memberwise_header,
-                                 std::vector<RootPrimitiveValue>& values, std::vector<int32_t>& flat_indices,
-                                 std::string& failure_reason, bool collect_indices = true);
+                                 RootNumericBuffer& values, std::vector<int32_t>& flat_indices,
+                                 std::string& failure_reason, bool collect_indices = true,
+                                 const SelectionSpanSet* selection = nullptr);
 
 /// Decodes the member column after ROOT has parsed a possibly variable-size
 /// collection/version header and returned the exact payload cursor.
 bool DecodeSerializedVectorPayload(const uint8_t* bytes, size_t entry_size, size_t payload_offset, uint64_t count,
                                    const SerializedEntryLayout& layout, uint64_t max_values_per_entry,
-                                   std::vector<RootPrimitiveValue>& values, std::vector<int32_t>& flat_indices,
-                                   std::string& failure_reason, bool collect_indices = true);
+                                   RootNumericBuffer& values, std::vector<int32_t>& flat_indices,
+                                   std::string& failure_reason, bool collect_indices = true,
+                                   const SelectionSpanSet* selection = nullptr);
+
+/// Decodes a standalone version-9 or version-10 primitive STL vector with an exact entry frame.
+bool DecodeSerializedPrimitiveVectorEntry(const uint8_t* bytes, size_t entry_size,
+                                          const SerializedEntryLayout& layout, uint64_t max_values_per_entry,
+                                          RootNumericBuffer& values, std::vector<int32_t>& flat_indices,
+                                          std::string& failure_reason, bool collect_indices = true,
+                                          const SelectionSpanSet* selection = nullptr);
 
 /// Bounded byte-backed primitive pages. Source entry must outlive the cursor.
 class SerializedVectorPageCursor final
 {
   public:
     bool Open(const uint8_t* bytes, size_t entry_size, size_t payload_offset, uint64_t count,
-              const SerializedEntryLayout& source_layout, std::string& failure_reason);
-    bool ReadPage(size_t maximum_rows, std::vector<RootPrimitiveValue>& values, std::vector<int32_t>& flat_indices,
+              const SerializedEntryLayout& source_layout, std::string& failure_reason,
+              const SelectionSpanSet* selection = nullptr);
+    bool ReadPage(size_t maximum_rows, RootNumericBuffer& values, std::vector<int32_t>& flat_indices,
                   std::string& failure_reason, bool collect_indices = true);
     [[nodiscard]] bool HasMore() const noexcept;
     void Reset() noexcept;
@@ -77,6 +89,7 @@ class SerializedVectorPageCursor final
     SerializedPrimitiveKind kind = SerializedPrimitiveKind::UNKNOWN;
     uint64_t value_count = 0;
     uint64_t next_value = 0;
+    SelectionSpanSet selection = SelectionSpanSet::All();
 };
 
 /// Decodes a nested STL primitive member column located by ROOT actions.
@@ -84,18 +97,20 @@ bool DecodeSerializedNestedPrimitiveVectorColumn(const uint8_t* bytes, size_t en
                                                  uint64_t outer_count, const SerializedEntryLayout& layout,
                                                  uint64_t max_values_per_entry, std::vector<double>& values,
                                                  std::vector<int32_t>& flat_indices, std::string& failure_reason,
-                                                 bool collect_indices = true);
+                                                 bool collect_indices = true,
+                                                 const SelectionSpanSet* selection = nullptr);
 bool DecodeSerializedNestedPrimitiveVectorColumn(const uint8_t* bytes, size_t entry_size, size_t column_offset,
                                                  uint64_t outer_count, const SerializedEntryLayout& layout,
-                                                 uint64_t max_values_per_entry, std::vector<RootPrimitiveValue>& values,
+                                                 uint64_t max_values_per_entry, RootNumericBuffer& values,
                                                  std::vector<int32_t>& flat_indices, std::string& failure_reason,
-                                                 bool collect_indices = true);
+                                                 bool collect_indices = true,
+                                                 const SelectionSpanSet* selection = nullptr);
 
 /// Compares serialized output against universal object decoding.
 bool EqualDecodedValues(const std::vector<double>& left, const std::vector<int32_t>& left_indices,
                         const std::vector<double>& right, const std::vector<int32_t>& right_indices);
-bool EqualDecodedValues(const std::vector<RootPrimitiveValue>& left, const std::vector<int32_t>& left_indices,
-                        const std::vector<RootPrimitiveValue>& right, const std::vector<int32_t>& right_indices);
+bool EqualDecodedValues(const RootNumericBuffer& left, const std::vector<int32_t>& left_indices,
+                        const RootNumericBuffer& right, const std::vector<int32_t>& right_indices);
 
 } // namespace duckdb::rootlake
 

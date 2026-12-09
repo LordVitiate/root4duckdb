@@ -29,8 +29,8 @@ LOAD {q(str(args.extension))};
 SET threads={workers};
 SET preserve_insertion_order={'true' if ordered else 'false'};
 SET root_max_in_flight_files={args.max_in_flight_files};
-SET root_memory_limit={q(args.root_memory_limit)};
-PRAGMA enable_profiling='json';
+SET memory_limit={q(args.memory_limit)};
+SET enable_profiling='json';
 SET profiling_output={q(str(profile))};
 """
     if reader == "direct":
@@ -153,8 +153,20 @@ def run(args, output: Path, reader: str, workers: int, ordered: bool) -> dict:
             time.sleep(0.25)
         status = process.wait()
     usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+    values = []
     with result.open(newline="") as handle:
-        values = next(csv.reader(handle), [])
+        for candidate in csv.reader(handle):
+            if len(candidate) != 4:
+                continue
+            try:
+                int(candidate[0].strip())
+                int(candidate[1].strip())
+                int(candidate[2].strip())
+                float(candidate[3].strip())
+            except ValueError:
+                continue
+            values = candidate
+            break
     metrics = extra_info(profile)
     record = {
         "case": label, "exit": status, "wall_s": round(time.monotonic() - begin, 3),
@@ -195,7 +207,7 @@ def main() -> int:
     parser.add_argument("--direct-entries", type=int, default=1048576)
     parser.add_argument("--indexed-entries", type=int, default=128)
     parser.add_argument("--max-in-flight-files", type=int, default=14)
-    parser.add_argument("--root-memory-limit", default="4GB")
+    parser.add_argument("--memory-limit", default="4GB")
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
     args.repo = args.repo.resolve()

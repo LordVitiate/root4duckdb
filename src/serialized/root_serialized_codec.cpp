@@ -1,3 +1,4 @@
+#include "root4duckdb/serialized/root_primitive_decoder.hpp"
 #include "root4duckdb/serialized/root_serialized_codec.hpp"
 
 #include "root4duckdb/serialized/root_serialized_codec_utils.hpp"
@@ -51,6 +52,16 @@ void PushArrayCoordinates(uint64_t flat, const std::vector<uint32_t>& dimensions
         const size_t dim = reverse - 1;
         indices[old_size + dim] = static_cast<int32_t>(flat % dimensions[dim]);
         flat /= dimensions[dim];
+    }
+}
+
+void BuildCoordinates(uint64_t flat, const SerializedEntryLayout& layout, std::vector<int32_t>& indices)
+{
+    indices.clear();
+    indices.push_back(static_cast<int32_t>(flat / layout.fixed_array_length));
+    if (layout.fixed_array_length > 1)
+    {
+        PushArrayCoordinates(flat % layout.fixed_array_length, layout.array_dimensions, indices);
     }
 }
 
@@ -108,8 +119,9 @@ SerializedPrimitiveKind ClassifySerializedPrimitive(const std::string& raw_type)
 
 template <class VALUE>
 bool DecodeVectorPayload(const uint8_t* bytes, size_t entry_size, size_t payload_offset, uint64_t count,
-                         const SerializedEntryLayout& layout, uint64_t max_values_per_entry, std::vector<VALUE>& values,
-                         std::vector<int32_t>& flat_indices, std::string& failure_reason, bool collect_indices)
+                         const SerializedEntryLayout& layout, uint64_t max_values_per_entry, VALUE& values,
+                         std::vector<int32_t>& flat_indices, std::string& failure_reason, bool collect_indices,
+                         const SelectionSpanSet* selection)
 {
     values.clear();
     flat_indices.clear();
@@ -171,42 +183,75 @@ bool DecodeVectorPayload(const uint8_t* bytes, size_t entry_size, size_t payload
         return false;
     }
     const uint8_t* projected = bytes + payload_offset + prefix_bytes;
-    values.reserve(static_cast<size_t>(value_count));
-    if (collect_indices)
+    const bool selective = selection && !selection->IsAll();
+    return serialized_codec::PrimitiveDecoder::DecodeRange(primitive_kind, values, [&](auto& output, auto decode)
     {
-        flat_indices.reserve(static_cast<size_t>(value_count * layout.index_depth));
-    }
-    for (uint64_t element = 0; element < count; ++element)
-    {
-        for (uint64_t array_index = 0; array_index < layout.fixed_array_length; ++array_index)
+        if (!selective)
         {
-            const uint64_t flat = element * layout.fixed_array_length + array_index;
-            VALUE value{};
-            const bool decoded =
-                serialized_codec::DecodePrimitive(projected + flat * layout.value_bytes, primitive_kind, value);
-            if (!decoded)
-            {
-                failure_reason = "unsupported primitive decoder for " + layout.value_type;
-                values.clear();
-                flat_indices.clear();
-                return false;
-            }
-            values.push_back(value);
+            output.reserve(static_cast<size_t>(value_count));
             if (collect_indices)
             {
-                flat_indices.push_back(static_cast<int32_t>(element));
-                if (layout.fixed_array_length > 1)
+                flat_indices.reserve(static_cast<size_t>(value_count * layout.index_depth));
+            }
+        }
+        if (selective && selection->Empty())
+        {
+            return true;
+        }
+        std::vector<int32_t> coordinates;
+        if (selective && layout.index_depth > 1)
+        {
+            coordinates.reserve(layout.index_depth);
+        }
+        for (uint64_t flat = 0; flat < value_count; ++flat)
+        {
+            if (selective && layout.index_depth == 1)
+            {
+                flat = selection->NextSelectedIndex(flat, value_count);
+                if (flat == value_count)
                 {
-                    PushArrayCoordinates(array_index, layout.array_dimensions, flat_indices);
+                    break;
+                }
+            }
+            const uint64_t element = flat / layout.fixed_array_length;
+            const uint64_t array_index = flat % layout.fixed_array_length;
+            if (selective)
+            {
+                if (layout.index_depth == 1)
+                {
+                    const auto coordinate = static_cast<int32_t>(flat);
+                    if (!selection->Accept(&coordinate, 1)) continue;
+                }
+                else
+                {
+                    BuildCoordinates(flat, layout, coordinates);
+                    if (!selection->Accept(coordinates)) continue;
+                }
+            }
+            output.push_back(decode(projected + flat * layout.value_bytes));
+            if (collect_indices)
+            {
+                if (selective && layout.index_depth > 1)
+                {
+                    flat_indices.insert(flat_indices.end(), coordinates.begin(), coordinates.end());
+                }
+                else
+                {
+                    flat_indices.push_back(static_cast<int32_t>(element));
+                    if (layout.fixed_array_length > 1)
+                    {
+                        PushArrayCoordinates(array_index, layout.array_dimensions, flat_indices);
+                    }
                 }
             }
         }
-    }
-    return true;
+        return true;
+    });
 }
 
 bool SerializedVectorPageCursor::Open(const uint8_t* bytes, size_t entry_size, size_t payload_offset, uint64_t count,
-                                      const SerializedEntryLayout& source_layout, std::string& reason)
+                                      const SerializedEntryLayout& source_layout, std::string& reason,
+                                      const SelectionSpanSet* selection_p)
 {
     Reset();
     reason.clear();
@@ -266,10 +311,11 @@ bool SerializedVectorPageCursor::Open(const uint8_t* bytes, size_t entry_size, s
     layout = source_layout;
     kind = checked_kind;
     value_count = total;
+    selection = selection_p ? *selection_p : SelectionSpanSet::All();
     return true;
 }
 
-bool SerializedVectorPageCursor::ReadPage(size_t maximum_rows, std::vector<RootPrimitiveValue>& values,
+bool SerializedVectorPageCursor::ReadPage(size_t maximum_rows, RootNumericBuffer& values,
                                           std::vector<int32_t>& flat_indices, std::string& reason, bool collect_indices)
 {
     values.clear();
@@ -280,41 +326,81 @@ bool SerializedVectorPageCursor::ReadPage(size_t maximum_rows, std::vector<RootP
         return false;
     }
     // STANDARD_VECTOR_SIZE = 2048; reject accidental entry-sized page requests.
-    const auto rows =
-        static_cast<size_t>(std::min<uint64_t>(value_count - next_value, std::min<size_t>(maximum_rows, 2048)));
+    const auto rows = std::min<size_t>(maximum_rows, 2048);
     if (collect_indices && rows > flat_indices.max_size() / layout.index_depth)
     {
         reason = "serialized cursor index page exceeds vector capacity";
         return false;
     }
-    values.reserve(rows);
-    if (collect_indices)
+    if (selection.Empty())
     {
-        flat_indices.reserve(rows * layout.index_depth);
+        next_value = value_count;
+        return false;
     }
-    for (size_t i = 0; i < rows; ++i)
+    const bool decoded = serialized_codec::PrimitiveDecoder::DecodeRange(kind, values, [&](auto& output, auto decode)
     {
-        const auto flat = next_value + i;
-        RootPrimitiveValue value;
-        if (!serialized_codec::DecodePrimitive(projected + flat * layout.value_bytes, kind, value))
-        {
-            values.clear();
-            flat_indices.clear();
-            reason = "serialized cursor primitive decode failed";
-            return false;
-        }
-        values.push_back(value);
+        output.reserve(rows);
         if (collect_indices)
         {
-            flat_indices.push_back(static_cast<int32_t>(flat / layout.fixed_array_length));
-            if (layout.fixed_array_length > 1)
+            flat_indices.reserve(rows * layout.index_depth);
+        }
+        const bool selective = !selection.IsAll();
+        std::vector<int32_t> coordinates;
+        if (selective && layout.index_depth > 1)
+        {
+            coordinates.reserve(layout.index_depth);
+        }
+        while (next_value < value_count && output.size() < rows)
+        {
+            uint64_t flat = next_value++;
+            if (selective && layout.index_depth == 1)
             {
-                PushArrayCoordinates(flat % layout.fixed_array_length, layout.array_dimensions, flat_indices);
+                flat = selection.NextSelectedIndex(flat, value_count);
+                if (flat == value_count)
+                {
+                    next_value = value_count;
+                    break;
+                }
+                next_value = flat + 1;
+            }
+            if (selective)
+            {
+                if (layout.index_depth == 1)
+                {
+                    const auto coordinate = static_cast<int32_t>(flat);
+                    if (!selection.Accept(&coordinate, 1)) continue;
+                }
+                else
+                {
+                    BuildCoordinates(flat, layout, coordinates);
+                    if (!selection.Accept(coordinates)) continue;
+                }
+            }
+            output.push_back(decode(projected + flat * layout.value_bytes));
+            if (collect_indices)
+            {
+                if (selective && layout.index_depth > 1)
+                {
+                    flat_indices.insert(flat_indices.end(), coordinates.begin(), coordinates.end());
+                }
+                else
+                {
+                    flat_indices.push_back(static_cast<int32_t>(flat / layout.fixed_array_length));
+                    if (layout.fixed_array_length > 1)
+                    {
+                        PushArrayCoordinates(flat % layout.fixed_array_length, layout.array_dimensions, flat_indices);
+                    }
+                }
             }
         }
+        return true;
+    });
+    if (!decoded)
+    {
+        reason = "serialized cursor primitive decode failed";
+        return false;
     }
-    next_value += rows;
-    return true;
+    return !values.empty();
 }
 
 bool SerializedVectorPageCursor::HasMore() const noexcept
@@ -329,12 +415,14 @@ void SerializedVectorPageCursor::Reset() noexcept
     kind = SerializedPrimitiveKind::UNKNOWN;
     value_count = 0;
     next_value = 0;
+    selection = SelectionSpanSet::All();
 }
 
 template <class VALUE>
 bool DecodeVectorEntry(const uint8_t* bytes, size_t entry_size, const SerializedEntryLayout& layout,
-                       uint64_t max_values_per_entry, uint32_t& observed_memberwise_header, std::vector<VALUE>& values,
-                       std::vector<int32_t>& flat_indices, std::string& failure_reason, bool collect_indices)
+                       uint64_t max_values_per_entry, uint32_t& observed_memberwise_header, VALUE& values,
+                       std::vector<int32_t>& flat_indices, std::string& failure_reason, bool collect_indices,
+                       const SelectionSpanSet* selection)
 {
     values.clear();
     flat_indices.clear();
@@ -374,34 +462,71 @@ bool DecodeVectorEntry(const uint8_t* bytes, size_t entry_size, const Serialized
         return false;
     }
     return DecodeVectorPayload(bytes, entry_size, cursor.Offset(), count, layout, max_values_per_entry, values,
-                               flat_indices, failure_reason, collect_indices);
+                               flat_indices, failure_reason, collect_indices, selection);
 }
 
 bool DecodeSerializedVectorEntry(const uint8_t* bytes, size_t entry_size, const SerializedEntryLayout& layout,
                                  uint64_t max_values_per_entry, uint32_t& observed_memberwise_header,
                                  std::vector<double>& values, std::vector<int32_t>& flat_indices,
-                                 std::string& failure_reason, bool collect_indices)
+                                 std::string& failure_reason, bool collect_indices,
+                                 const SelectionSpanSet* selection)
 {
     return DecodeVectorEntry(bytes, entry_size, layout, max_values_per_entry, observed_memberwise_header, values,
-                             flat_indices, failure_reason, collect_indices);
+                             flat_indices, failure_reason, collect_indices, selection);
+}
+
+bool DecodeSerializedPrimitiveVectorEntry(const uint8_t* bytes, size_t entry_size,
+                                          const SerializedEntryLayout& layout, uint64_t max_values_per_entry,
+                                          RootNumericBuffer& values, std::vector<int32_t>& flat_indices,
+                                          std::string& failure_reason, bool collect_indices,
+                                          const SelectionSpanSet* selection)
+{
+    values.clear();
+    flat_indices.clear();
+    serialized_codec::CheckedByteCursor cursor(bytes, entry_size);
+    uint32_t frame = 0;
+    uint16_t version = 0;
+    uint32_t count = 0;
+    if (!cursor.ReadBE32(frame) || !cursor.ReadBE16(version) || !cursor.ReadBE32(count) ||
+        (frame & ~serialized_codec::ROOT_BYTE_COUNT_VALUE_MASK) != serialized_codec::ROOT_BYTE_COUNT_MASK ||
+        static_cast<uint64_t>(frame & serialized_codec::ROOT_BYTE_COUNT_VALUE_MASK) + 4 != entry_size ||
+        (version != 9 && version != 10))
+    {
+        failure_reason = "unsupported standalone ROOT vector frame (version=" + std::to_string(version) +
+                         ", entry_bytes=" + std::to_string(entry_size) +
+                         ", frame=" + std::to_string(frame) + ")";
+        return false;
+    }
+    if (!layout.value_bytes || layout.index_depth != 1 || layout.fixed_array_length != 1 ||
+        layout.bytes_before_value_per_element || !layout.array_dimensions.empty() ||
+        count > max_values_per_entry || count > static_cast<uint32_t>(std::numeric_limits<int32_t>::max()) ||
+        static_cast<uint64_t>(count) * layout.value_bytes != cursor.Remaining())
+    {
+        failure_reason = "standalone ROOT vector count or payload size is inconsistent";
+        return false;
+    }
+    return DecodeVectorPayload(bytes, entry_size, cursor.Offset(), count, layout, max_values_per_entry,
+                               values, flat_indices, failure_reason, collect_indices, selection);
 }
 
 bool DecodeSerializedVectorPayload(const uint8_t* bytes, size_t entry_size, size_t payload_offset, uint64_t count,
                                    const SerializedEntryLayout& layout, uint64_t max_values_per_entry,
-                                   std::vector<RootPrimitiveValue>& values, std::vector<int32_t>& flat_indices,
-                                   std::string& failure_reason, bool collect_indices)
+                                   RootNumericBuffer& values, std::vector<int32_t>& flat_indices,
+                                   std::string& failure_reason, bool collect_indices,
+                                   const SelectionSpanSet* selection)
 {
     return DecodeVectorPayload(bytes, entry_size, payload_offset, count, layout, max_values_per_entry, values,
-                               flat_indices, failure_reason, collect_indices);
+                               flat_indices, failure_reason, collect_indices, selection);
 }
 
 bool DecodeSerializedVectorEntry(const uint8_t* bytes, size_t entry_size, const SerializedEntryLayout& layout,
                                  uint64_t max_values_per_entry, uint32_t& observed_memberwise_header,
-                                 std::vector<RootPrimitiveValue>& values, std::vector<int32_t>& flat_indices,
-                                 std::string& failure_reason, bool collect_indices)
+                                 RootNumericBuffer& values, std::vector<int32_t>& flat_indices,
+                                 std::string& failure_reason, bool collect_indices,
+                                 const SelectionSpanSet* selection)
 {
     return DecodeVectorEntry(bytes, entry_size, layout, max_values_per_entry, observed_memberwise_header, values,
-                             flat_indices, failure_reason, collect_indices);
+                             flat_indices, failure_reason, collect_indices, selection);
 }
 
 bool EqualDecodedValues(const std::vector<double>& left, const std::vector<int32_t>& left_indices,
@@ -426,8 +551,8 @@ bool EqualDecodedValues(const std::vector<double>& left, const std::vector<int32
     return true;
 }
 
-bool EqualDecodedValues(const std::vector<RootPrimitiveValue>& left, const std::vector<int32_t>& left_indices,
-                        const std::vector<RootPrimitiveValue>& right, const std::vector<int32_t>& right_indices)
+bool EqualDecodedValues(const RootNumericBuffer& left, const std::vector<int32_t>& left_indices,
+                        const RootNumericBuffer& right, const std::vector<int32_t>& right_indices)
 {
     if (left_indices != right_indices || left.size() != right.size())
     {

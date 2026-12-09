@@ -5,6 +5,8 @@ Checks: >
   performance-*,
   portability-*,
   misc-const-correctness,
+  misc-definitions-in-headers,
+  readability-redundant-inline-specifier,
   readability-braces-around-statements,
   readability-make-member-function-const,
   readability-avoid-const-params-in-decls,
@@ -12,5 +14,5 @@ Checks: >
   readability-qualified-auto,
   -bugprone-easily-swappable-parameters
 WarningsAsErrors: ''
-HeaderFilterRegex: 'src/.*'
+HeaderFilterRegex: '(src|include/root4duckdb)/.*'
 FormatStyle: file

@@ -121,7 +121,6 @@ int main(int argc, char** argv)
         WHERE function_name IN (
             'read_root',
             'root_build_index',
-            'root_build_dataset_index',
             'read_root_dataset',
             'root_dataset_stats',
             'root_iceberg_catalog'
@@ -140,9 +139,9 @@ int main(int argc, char** argv)
     }
 
     const auto registered = duckdb_value_int64(&functions.value, 0, 0);
-    if (registered != 6)
+    if (registered != 5)
     {
-        std::cerr << "[ERROR] Expected 6 ROOT4DuckDB functions, found " << registered << '\n';
+        std::cerr << "[ERROR] Expected 5 ROOT4DuckDB functions, found " << registered << '\n';
         return 1;
     }
 

@@ -1,12 +1,31 @@
 list(APPEND ROOT4DUCKDB_SOURCES
+    ${CMAKE_CURRENT_SOURCE_DIR}/root_entry_scheduler.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/root_direct_scheduler.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/root_describe.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/root_scan_bind.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/root_scan_filter_pruning.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/root_scan_state.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/root_file_inspect_context.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/root_scan_schema_builder.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/root_browse_bind_strategy.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/root_histogram_bind_strategy.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/root_physical_bind_strategy.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/root_semantic_bind_strategy.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/root_missing_bind_strategy.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/root_scan_binder.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/root_scan_pruning.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/root_scan_bind_data.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/root_scan_global_state.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/root_scan_local_state.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/root_scan_state_factory.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/root_scan_file_manager.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/root_scan_special_modes.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/root_scan_modes.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/root_scan_execute.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/root_scan_cached_mode.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/root_scan_primitive_tree_mode.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/root_scan_executor.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/root_scan_entry.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/root_scan_scalar_actual.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/root_scan_serialized_result.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/root_scan_cursor.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/root_scan_cache.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/root_scan_explain.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/root_scan_selection.cpp
 )
 set(ROOT4DUCKDB_SOURCES ${ROOT4DUCKDB_SOURCES} PARENT_SCOPE)

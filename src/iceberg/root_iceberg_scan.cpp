@@ -1,204 +1,300 @@
 #include "root4duckdb/iceberg/root_iceberg_internal.hpp"
+#include "root4duckdb/core/root_diagnostic_types.hpp"
 
-#include "duckdb/common/types/data_chunk.hpp"
+#include "duckdb/common/arrow/arrow_converter.hpp"
+#include "duckdb/common/identifier.hpp"
+#include "duckdb/function/table/arrow.hpp"
 #include "duckdb/function/table_function.hpp"
-
-#include "iceberg/manifest/manifest_entry.h"
+#include "iceberg/data/file_scan_task_reader.h"
+#include "iceberg/expression/expressions.h"
+#include "iceberg/name_mapping.h"
+#include "iceberg/schema.h"
 #include "iceberg/table.h"
 #include "iceberg/table_scan.h"
+#include "iceberg/type.h"
 
-#include <filesystem>
-#include <sstream>
-#include <string>
-#include <string_view>
-#include <unordered_map>
+#include <cstdio>
+#include <exception>
+#include <memory>
 #include <utility>
 #include <vector>
 
-namespace duckdb::rootlake
+namespace duckdb::rootlake::iceberg_internal
 {
-namespace fs = std::filesystem;
-
 namespace
 {
 
-using iceberg::Namespace;
-using iceberg::TableIdentifier;
-using iceberg_internal::OpenCatalog;
-using iceberg_internal::SqlCatalog;
-using iceberg_internal::SqlLiteral;
-using iceberg_internal::Take;
-
-std::unordered_map<std::string, RootIcebergTableCommit> ReadStateFromCatalog(const std::shared_ptr<SqlCatalog>& catalog)
+void TraceIcebergScan(const char* stage)
 {
-    std::unordered_map<std::string, RootIcebergTableCommit> out;
-    for (const auto& name : {"files", "schemas", "access", "baskets", "snapshots", "commits"})
+    static const bool enabled = RootDiagnosticEnabled("ROOT4DUCKDB_ICEBERG_TRACE");
+    if (enabled)
     {
-        const TableIdentifier identifier{Namespace{{"root_index"}}, name};
-        const auto exists = Take(catalog->TableExists(identifier), "check Iceberg table " + identifier.ToString());
-        if (!exists)
-        {
-            continue;
-        }
-        auto table = Take(catalog->LoadTable(identifier), "load Iceberg table " + identifier.ToString());
-        RootIcebergTableCommit state;
-        state.table_name = name;
-        state.metadata_location = std::string(table->metadata_file_location());
-        auto snapshot_result = table->current_snapshot();
-        if (snapshot_result)
-        {
-            state.iceberg_snapshot_id = snapshot_result.value()->snapshot_id;
-            state.manifest_list = snapshot_result.value()->manifest_list;
-        }
-        out.emplace(name, std::move(state));
+        std::fprintf(stderr, "[ROOT4DUCKDB][ICEBERG_SCAN] %s\n", stage);
+        std::fflush(stderr);
     }
-    return out;
 }
 
-struct CatalogInspectBindData final : public TableFunctionData
+LogicalType ToDuckType(iceberg::TypeId type)
 {
-    std::vector<RootIcebergTableCommit> rows;
-};
-
-struct CatalogInspectState final : public GlobalTableFunctionState
-{
-    idx_t offset = 0;
-    idx_t MaxThreads() const override
+    switch (type)
     {
-        return 1;
+    case iceberg::TypeId::kBoolean: return LogicalType::BOOLEAN;
+    case iceberg::TypeId::kInt: return LogicalType::INTEGER;
+    case iceberg::TypeId::kLong: return LogicalType::BIGINT;
+    case iceberg::TypeId::kFloat: return LogicalType::FLOAT;
+    case iceberg::TypeId::kDouble: return LogicalType::DOUBLE;
+    case iceberg::TypeId::kString: return LogicalType::VARCHAR;
+    case iceberg::TypeId::kBinary: return LogicalType::BLOB;
+    default: throw NotImplementedException("Unsupported ROOT index Iceberg field type");
     }
-};
+}
 
-unique_ptr<FunctionData> CatalogInspectBind(ClientContext&, TableFunctionBindInput& input, vector<LogicalType>& types,
-                                            vector<Identifier>& names)
+using ScanTasks = std::vector<std::shared_ptr<iceberg::FileScanTask>>;
+
+class IcebergTaskStream final : public ArrowArrayStreamWrapper
 {
-    auto data = make_uniq<CatalogInspectBindData>();
-    auto state = LoadRootIcebergCatalogState(input.inputs[0].ToString());
-    for (const auto& name : {"files", "schemas", "access", "baskets", "snapshots", "commits"})
+  public:
+    IcebergTaskStream(std::unique_ptr<iceberg::FileScanTaskReader> reader_p, ScanTasks tasks_p)
+        : reader(std::move(reader_p)), tasks(std::move(tasks_p))
     {
-        auto it = state.find(name);
-        if (it != state.end())
+    }
+
+    ~IcebergTaskStream() override { Close(); }
+
+    shared_ptr<ArrowArrayWrapper> GetNextChunk() override
+    {
+        for (;;)
         {
-            data->rows.push_back(it->second);
+            if (!active.release)
+            {
+                if (next == tasks.size())
+                {
+                    return make_shared_ptr<ArrowArrayWrapper>();
+                }
+                const auto& task = tasks.at(next++);
+                if (!task || !task->data_file())
+                {
+                    throw IOException("Invalid Iceberg metadata scan task");
+                }
+                TraceIcebergScan("open file begin");
+                active = Take(reader->Open(*task), "open Iceberg metadata file");
+                TraceIcebergScan("open file end");
+                if (!active.release || !active.get_next)
+                {
+                    throw IOException("Iceberg returned an invalid Arrow stream");
+                }
+            }
+            TraceIcebergScan("next batch begin");
+            auto chunk = make_shared_ptr<ArrowArrayWrapper>();
+            int result;
+            try
+            {
+                result = active.get_next(&active, &chunk->arrow_array);
+            }
+            catch (const std::exception& error)
+            {
+                TraceIcebergScan(error.what());
+                throw;
+            }
+            if (result != 0)
+            {
+                const char* error = active.get_last_error ? active.get_last_error(&active) : nullptr;
+                TraceIcebergScan(error ? error : "unknown Arrow error");
+                throw IOException("Read Iceberg metadata batch: " + std::string(error ? error : "unknown Arrow error"));
+            }
+            TraceIcebergScan("next batch end");
+            if (!chunk->arrow_array.release)
+            {
+                Close();
+                continue;
+            }
+            if (chunk->arrow_array.length != 0)
+            {
+                return chunk;
+            }
         }
     }
-    names = {"table_name", "iceberg_snapshot_id", "metadata_location", "manifest_list"};
-    types = {LogicalType::VARCHAR, LogicalType::BIGINT, LogicalType::VARCHAR, LogicalType::VARCHAR};
+
+  private:
+    void Close() noexcept
+    {
+        if (active.release)
+        {
+            TraceIcebergScan("release stream begin");
+            active.release(&active);
+            TraceIcebergScan("release stream end");
+        }
+        active = {};
+    }
+
+    std::unique_ptr<iceberg::FileScanTaskReader> reader;
+    ScanTasks tasks;
+    size_t next = 0;
+    ArrowArrayStream active{};
+};
+
+class IcebergScanFactory final : public ArrowScanFactory
+{
+  public:
+    IcebergScanFactory(ClientContext& context_p, std::shared_ptr<iceberg::Schema> schema_p,
+                       std::shared_ptr<iceberg::Table> table_p, ScanTasks tasks_p)
+        : context(context_p), schema(std::move(schema_p)), table(std::move(table_p)), tasks(std::move(tasks_p))
+    {
+        for (const auto& field : schema->fields())
+        {
+            types.push_back(ToDuckType(field.type()->type_id()));
+            names.emplace_back(field.name());
+        }
+    }
+
+    void GetSchema(ArrowSchema& output) override
+    {
+        ClientProperties options;
+        options.client_context = &context;
+        TraceIcebergScan("convert schema begin");
+        ArrowConverter::ToArrowSchema(&output, types, names, options);
+        TraceIcebergScan("convert schema end");
+    }
+
+    unique_ptr<ArrowArrayStreamWrapper> ProduceStream(ArrowStreamParameters& parameters) override
+    {
+        TraceIcebergScan("produce stream begin");
+        std::vector<iceberg::SchemaField> fields;
+        for (const auto& name : parameters.projected_columns.columns)
+        {
+            const auto field = Take(schema->FindFieldByName(name), "resolve Iceberg projected field");
+            if (!field)
+            {
+                throw IOException("Missing Iceberg projected field: " + name);
+            }
+            fields.push_back(field->get());
+        }
+        if (fields.empty())
+        {
+            if (schema->fields().empty())
+            {
+                throw IOException("ROOT index Iceberg schema has no fields");
+            }
+            fields.push_back(schema->fields().front());
+        }
+        auto projection = Take(iceberg::Schema::Make(std::move(fields), schema->schema_id(), std::vector<int32_t>{}),
+                               "project Iceberg metadata fields");
+        iceberg::FileScanTaskReader::Options options;
+        options.io = table->io();
+        options.table_schema = schema;
+        options.projected_schema = std::shared_ptr<iceberg::Schema>(std::move(projection));
+        options.schemas = table->metadata()->schemas;
+        options.name_mapping = std::shared_ptr<iceberg::NameMapping>(
+            Take(iceberg::CreateMapping(*schema), "resolve ROOT index name mapping"));
+        TraceIcebergScan("make task reader begin");
+        auto reader = Take(iceberg::FileScanTaskReader::Make(std::move(options)), "create Iceberg metadata reader");
+        TraceIcebergScan("make task reader end");
+        return make_uniq<IcebergTaskStream>(std::move(reader), tasks);
+    }
+
+  private:
+    ClientContext& context;
+    std::shared_ptr<iceberg::Schema> schema;
+    std::shared_ptr<iceberg::Table> table;
+    ScanTasks tasks;
+    vector<LogicalType> types;
+    vector<string> names;
+};
+
+unique_ptr<FunctionData> BindMetadataScan(ClientContext& context, TableFunctionBindInput& input,
+                                          vector<LogicalType>& types, vector<Identifier>& names)
+{
+    const auto catalog_path = input.inputs[0].GetValue<std::string>();
+    const auto table_name = input.inputs[1].GetValue<std::string>();
+    const auto snapshot_id = input.inputs[2].GetValue<int64_t>();
+    TraceIcebergScan("open catalog begin");
+    auto catalog = OpenCatalog(catalog_path);
+    TraceIcebergScan("open catalog end");
+    const iceberg::TableIdentifier identifier{iceberg::Namespace{{"root_index"}}, table_name};
+    auto table = Take(catalog->LoadTable(identifier), "load Iceberg metadata table");
+    TraceIcebergScan("load table end");
+    auto builder = Take(table->NewScan(), "create Iceberg metadata scan");
+    if (snapshot_id != 0)
+    {
+        builder->UseSnapshot(snapshot_id);
+    }
+    std::shared_ptr<iceberg::Expression> filter;
+    std::vector<iceberg::Literal> columns;
+    for (const auto& value : ListValue::GetChildren(input.inputs[3]))
+    {
+        columns.push_back(iceberg::Literal::String(value.GetValue<std::string>()));
+    }
+    if (!columns.empty())
+    {
+        filter = iceberg::Expressions::In("column_id", std::move(columns));
+    }
+    std::vector<iceberg::Literal> origins;
+    for (const auto& value : ListValue::GetChildren(input.inputs[4]))
+    {
+        origins.push_back(iceberg::Literal::String(value.GetValue<std::string>()));
+    }
+    if (!origins.empty())
+    {
+        auto generation = iceberg::Expressions::In("snapshot_id", std::move(origins));
+        filter = filter ? iceberg::Expressions::And(std::move(filter), std::move(generation)) : generation;
+    }
+    if (filter)
+    {
+        builder->Filter(std::move(filter));
+    }
+    auto scan = Take(builder->Build(), "build Iceberg metadata scan");
+    auto schema = Take(scan->schema(), "resolve Iceberg metadata schema");
+    TraceIcebergScan("plan files begin");
+    auto tasks = Take(scan->PlanFiles(), "plan Iceberg metadata scan");
+    TraceIcebergScan("plan files end");
+    auto factory = make_shared_ptr<IcebergScanFactory>(context, std::move(schema), std::move(table), std::move(tasks));
+    auto data = make_uniq<ArrowScanFunctionData>(std::move(factory));
+    data->factory->GetSchema(data->schema_root.arrow_schema);
+    TraceIcebergScan("populate DuckDB schema begin");
+    ArrowTableFunction::PopulateArrowTableSchema(context, data->arrow_table, data->schema_root.arrow_schema);
+    TraceIcebergScan("populate DuckDB schema end");
+    names = StringsToIdentifiers(data->arrow_table.GetNames());
+    types = data->arrow_table.GetTypes();
+    data->all_types = types;
+    TraceIcebergScan("bind end");
     return data;
 }
 
-unique_ptr<GlobalTableFunctionState> CatalogInspectInit(ClientContext&, TableFunctionInitInput&)
+unique_ptr<GlobalTableFunctionState> InitMetadataGlobal(ClientContext& context, TableFunctionInitInput& input)
 {
-    return make_uniq<CatalogInspectState>();
+    TraceIcebergScan("global init begin");
+    auto state = ArrowTableFunction::ArrowScanInitGlobal(context, input);
+    TraceIcebergScan("global init end");
+    return state;
 }
 
-void CatalogInspectScan(ClientContext&, TableFunctionInput& input, DataChunk& output)
+unique_ptr<LocalTableFunctionState> InitMetadataLocal(ExecutionContext& context, TableFunctionInitInput& input,
+                                                       GlobalTableFunctionState* global)
 {
-    auto& bind = input.bind_data->Cast<CatalogInspectBindData>();
-    auto& state = input.global_state->Cast<CatalogInspectState>();
-    idx_t count = 0;
-    while (state.offset < bind.rows.size() && count < STANDARD_VECTOR_SIZE)
-    {
-        const auto& row = bind.rows[state.offset++];
-        output.SetValue(0, count, Value(row.table_name));
-        output.SetValue(1, count, Value::BIGINT(row.iceberg_snapshot_id));
-        output.SetValue(2, count, Value(row.metadata_location));
-        output.SetValue(3, count, Value(row.manifest_list));
-        ++count;
-    }
-    output.SetCardinalityUnsafe(count);
+    TraceIcebergScan("local init begin");
+    auto state = ArrowTableFunction::ArrowScanInitLocal(context, input, global);
+    TraceIcebergScan("local init end");
+    return state;
+}
+
+void ScanMetadata(ClientContext& context, TableFunctionInput& input, DataChunk& output)
+{
+    TraceIcebergScan("DuckDB scan begin");
+    ArrowTableFunction::ArrowScanFunction(context, input, output);
+    TraceIcebergScan("DuckDB scan end");
 }
 
 } // namespace
 
-bool IsRootIcebergCatalog(const std::string& catalog_root)
+void RegisterRootIcebergMetadataScan(ExtensionLoader& loader)
 {
-    std::error_code error;
-    return fs::is_regular_file(fs::path(catalog_root) / "catalog.sqlite", error) && !error;
-}
-
-std::unordered_map<std::string, RootIcebergTableCommit> LoadRootIcebergCatalogState(const std::string& catalog_root)
-{
-    if (!IsRootIcebergCatalog(catalog_root))
-    {
-        throw IOException("Not a ROOT4DuckDB Iceberg SqlCatalog: " + catalog_root);
-    }
-    return ReadStateFromCatalog(OpenCatalog(catalog_root));
-}
-
-bool RootIcebergTableExists(const std::string& catalog_root, const std::string& table_name)
-{
-    auto catalog = OpenCatalog(catalog_root);
-    return Take(catalog->TableExists(TableIdentifier{Namespace{{"root_index"}}, table_name}),
-                "check Iceberg metadata table " + table_name);
-}
-
-std::string RootIcebergRelation(const std::string& catalog_root, const std::string& table_name,
-                                int64_t iceberg_snapshot_id)
-{
-    auto catalog = OpenCatalog(catalog_root);
-    const TableIdentifier identifier{Namespace{{"root_index"}}, table_name};
-    const auto exists = Take(catalog->TableExists(identifier), "check Iceberg table " + identifier.ToString());
-    if (!exists)
-    {
-        throw IOException("Missing root_index." + table_name + " in Iceberg catalog " + catalog_root);
-    }
-    auto table = Take(catalog->LoadTable(identifier), "load Iceberg table " + identifier.ToString());
-    auto scan_builder = Take(table->NewScan(), "create Iceberg scan for " + identifier.ToString());
-    if (iceberg_snapshot_id != 0)
-    {
-        scan_builder->UseSnapshot(iceberg_snapshot_id);
-    }
-    auto scan = Take(scan_builder->Build(), "build Iceberg scan for " + identifier.ToString());
-    auto tasks = Take(scan->PlanFiles(), "plan Iceberg files for " + identifier.ToString());
-    if (tasks.empty())
-    {
-        throw IOException("Iceberg table has no active data files: " + identifier.ToString());
-    }
-    std::ostringstream relation;
-    relation << "read_parquet([";
-    bool first = true;
-    for (const auto& task : tasks)
-    {
-        if (!task || !task->data_file())
-        {
-            throw IOException("Iceberg scan returned an invalid file task for " + identifier.ToString());
-        }
-        if (!task->delete_files().empty())
-        {
-            throw IOException("ROOT metadata scan cannot ignore Iceberg row-level deletes: " + table_name);
-        }
-        std::string path = task->data_file()->file_path;
-        constexpr std::string_view file_prefix = "file://";
-        if (path.rfind(file_prefix, 0) == 0)
-        {
-            path.erase(0, file_prefix.size());
-        }
-        if (!first)
-        {
-            relation << ',';
-        }
-        relation << SqlLiteral(path);
-        first = false;
-    }
-    relation << "], union_by_name=true)";
-    return relation.str();
-}
-
-std::string RootIcebergCommittedSnapshotsRelation(const std::string& catalog_root, uint32_t index_version)
-{
-    const auto commits = RootIcebergRelation(catalog_root, "commits");
-    return "(SELECT root_snapshot_id AS snapshot_id, root_snapshot_id, state, " + std::to_string(index_version) +
-           "::INTEGER AS index_version, committed_at_ns AS created_at_ns, "
-           "committed_at_ns, manifest_fingerprint, dictionary_fingerprint FROM " +
-           commits + ")";
-}
-
-void RegisterRootIcebergCatalog(ExtensionLoader& loader)
-{
-    const TableFunction function("root_iceberg_catalog", {LogicalType::VARCHAR}, CatalogInspectScan, CatalogInspectBind,
-                                 CatalogInspectInit);
+    TableFunction function("root_iceberg_metadata_scan",
+                           {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BIGINT,
+                            LogicalType::LIST(LogicalType::VARCHAR), LogicalType::LIST(LogicalType::VARCHAR)},
+                           ScanMetadata, BindMetadataScan, InitMetadataGlobal, InitMetadataLocal);
+    function.projection_pushdown = true;
+    function.parallelism = TableFunctionParallelism::SEQUENTIAL;
     loader.RegisterFunction(function);
 }
 
-} // namespace duckdb::rootlake
+} // namespace duckdb::rootlake::iceberg_internal

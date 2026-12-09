@@ -1,5 +1,4 @@
 #include "root4duckdb/reader/root_primitive_value.hpp"
-
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -7,6 +6,30 @@
 
 namespace duckdb::rootlake
 {
+
+void RootPrimitiveValue::AssignSigned(int64_t value) noexcept
+{
+    kind = RootPrimitiveKind::SIGNED;
+    signed_value = value;
+    unsigned_value = 0;
+    floating_value = 0.0;
+}
+
+void RootPrimitiveValue::AssignUnsigned(uint64_t value) noexcept
+{
+    kind = RootPrimitiveKind::UNSIGNED;
+    signed_value = 0;
+    unsigned_value = value;
+    floating_value = 0.0;
+}
+
+void RootPrimitiveValue::AssignFloating(double value) noexcept
+{
+    kind = RootPrimitiveKind::FLOATING;
+    signed_value = 0;
+    unsigned_value = 0;
+    floating_value = value;
+}
 
 RootPrimitiveValue RootPrimitiveValue::Signed(int64_t value)
 {
@@ -27,7 +50,6 @@ RootPrimitiveValue RootPrimitiveValue::Unsigned(uint64_t value)
 RootPrimitiveValue RootPrimitiveValue::Floating(double value)
 {
     RootPrimitiveValue result;
-    result.kind = RootPrimitiveKind::FLOATING;
     result.floating_value = value;
     return result;
 }

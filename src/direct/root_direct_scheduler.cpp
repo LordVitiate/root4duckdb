@@ -49,6 +49,16 @@ uint64_t RootDirectFileScheduler::CompletedFiles() const
     return completed_files_.load();
 }
 
+double RootDirectFileScheduler::Progress() const
+{
+    if (files_.empty())
+    {
+        return 100.0;
+    }
+    const auto resolved = static_cast<double>(CompletedFiles()) + static_cast<double>(SkippedFiles());
+    return std::min(100.0, 100.0 * resolved / static_cast<double>(files_.size()));
+}
+
 uint64_t RootDirectFileScheduler::PhysicalReadCalls() const
 {
     return physical_read_calls_.load();

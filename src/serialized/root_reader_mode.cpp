@@ -1,4 +1,4 @@
-#include "root4duckdb/serialized/root_serialized_reader.hpp"
+#include "root4duckdb/serialized/root_reader_mode.hpp"
 
 #include <algorithm>
 #include <cctype>

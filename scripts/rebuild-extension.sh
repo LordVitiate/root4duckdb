@@ -69,7 +69,7 @@ printf '[INFO] Existing build tree: %s\n' "$BUILD_DIR"
 printf '[INFO] Parallel jobs: %s\n' "$JOBS"
 printf '[INFO] Rebuilding changed extension sources only\n'
 
-# CMake/Ninja tracks dependencies. If only src/root_scan.cpp changed, only that
+# CMake/Ninja tracks dependencies. If only src/read_root.cpp changed, only that
 # translation unit is compiled, then root.duckdb_extension and duckdb are relinked.
 cmake --build "$BUILD_DIR" \
     --target root_extension root_loadable_extension duckdb \

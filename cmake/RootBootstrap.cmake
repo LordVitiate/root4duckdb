@@ -92,8 +92,15 @@ set_target_properties(${LOADABLE_EXTENSION_NAME} PROPERTIES
 target_compile_options(${LOADABLE_EXTENSION_NAME} PRIVATE
     "$<$<COMPILE_LANG_AND_ID:C,GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wshadow;-Wconversion;-Wsign-conversion>"
 )
-# Embed compatibility metadata only. Never embed an installation path.
+# Embed version and compatibility metadata, never an installation path.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION")
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" ROOT4DUCKDB_VERSION)
+string(STRIP "${ROOT4DUCKDB_VERSION}" ROOT4DUCKDB_VERSION)
+if(NOT ROOT4DUCKDB_VERSION MATCHES "^[0-9]+[.][0-9]+[.][0-9]+$")
+    message(FATAL_ERROR "Invalid ROOT4DuckDB VERSION: ${ROOT4DUCKDB_VERSION}")
+endif()
 target_compile_definitions(${LOADABLE_EXTENSION_NAME} PRIVATE
+    ROOT4DUCKDB_BUILD_VERSION="${ROOT4DUCKDB_VERSION}"
     ROOT4DUCKDB_BUILD_ROOT_VERSION="${ROOT4DUCKDB_ROOT_VERSION}"
     ROOT4DUCKDB_BUILD_DUCKDB_VERSION="${DUCKDB_NORMALIZED_VERSION}"
 )

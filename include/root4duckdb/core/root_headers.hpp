@@ -3,6 +3,7 @@
 
 // Parse ROOT headers before removing BIT, which conflicts with DuckDB identifiers.
 #include "Rtypes.h"
+#include "RZip.h"
 #include "TArrayD.h"
 #include "TAxis.h"
 #include "TH1.h"
@@ -16,9 +17,13 @@
 #include "TBranch.h"
 #include "TBranchElement.h"
 #include "TClass.h"
+#include "TDirectory.h"
+#include "TError.h"
 #include "TFile.h"
+#include "TFileCacheRead.h"
 #include "TKey.h"
 #include "TLeaf.h"
+#include "TLeafC.h"
 #include "TROOT.h"
 #include "TStreamerElement.h"
 #include "TStreamerInfo.h"
@@ -26,6 +31,7 @@
 #include "TString.h"
 #include "TSystem.h"
 #include "TTree.h"
+#include "TTreePerfStats.h"
 #include "TTreeCache.h"
 #include "TVirtualCollectionProxy.h"
 

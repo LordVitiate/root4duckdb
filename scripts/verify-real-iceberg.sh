@@ -21,7 +21,7 @@ TREE="${ROOT4DUCKDB_VERIFY_TREE:-PaEvent}"
   exit 2
 }
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-REGISTERED="$("${DUCKDB_BIN}" -csv -noheader :memory: -c "SELECT count(*) > 0 FROM duckdb_functions() WHERE function_name='root_build_dataset_index';")"
+REGISTERED="$("${DUCKDB_BIN}" -csv -noheader :memory: -c "SELECT count(*) > 0 FROM duckdb_functions() WHERE function_name='root_build_index';")"
 DUCKDB_ARGS=(-bail)
 if [[ "$REGISTERED" == "false" ]]; then
   ROOT_EXTENSION="$PROJECT_DIR/build/release/extension/root/root.duckdb_extension"
@@ -35,8 +35,8 @@ fi
 "${DUCKDB_BIN}" "${DUCKDB_ARGS[@]}" :memory: <<SQL
 SET threads=1;
 SET root_max_in_flight_files=1;
-SET root_memory_limit='2GB';
-SELECT * FROM root_build_dataset_index(
+SET memory_limit='2GB';
+SELECT * FROM root_build_index(
   '${ROOT_FILE}', '${TREE}', '${PATH_VALUE}', '${CATALOG}',
   dictionary := '${DICTIONARY}',
   catalog_mode := 'sqlite'

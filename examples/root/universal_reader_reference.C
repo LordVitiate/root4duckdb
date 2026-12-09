@@ -134,10 +134,6 @@ class PathParser
         {
             p = p.substr(1);
         }
-        if (p.find("events/") == 0)
-        {
-            p = p.substr(8);
-        }
         std::vector<std::string> parts;
         std::stringstream ss(p);
         std::string part;

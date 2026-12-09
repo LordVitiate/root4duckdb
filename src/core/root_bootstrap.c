@@ -35,6 +35,10 @@
 #define ROOT4DUCKDB_BUILD_ROOT_VERSION ""
 #endif
 
+#ifndef ROOT4DUCKDB_BUILD_VERSION
+#error "ROOT4DUCKDB_BUILD_VERSION must be defined"
+#endif
+
 #ifndef ROOT4DUCKDB_BUILD_DUCKDB_VERSION
 #error "ROOT4DUCKDB_BUILD_DUCKDB_VERSION must be defined"
 #endif
@@ -94,25 +98,45 @@ static char g_runtime_error[8192];
 static void* g_payload_handle = NULL;
 static root4duckdb_payload_init_fn g_payload_init = NULL;
 
+static int load_debug_enabled(void)
+{
+    const char* value = getenv("ROOT4DUCKDB_DEBUG");
+    return value && *value && strcmp(value, "0") != 0;
+}
+
 static void bootstrap_trace(const char* stage)
 {
-    const char* debug = getenv("ROOT4DUCKDB_DEBUG");
-    if (!debug || !*debug || strcmp(debug, "0") == 0)
+    if (!load_debug_enabled())
     {
         return;
     }
     (void)fprintf(stderr, "[ROOT4DUCKDB][BOOTSTRAP] %s\n", stage);
-    (void)fflush(stderr);
+}
+
+static const char* load_status_color(void)
+{
+    const char* disabled = getenv("NO_COLOR");
+    return isatty(STDERR_FILENO) && (!disabled || !*disabled) ? "\033[31m" : "";
+}
+
+static void load_failure(const char* message)
+{
+    const char* color = load_status_color();
+    (void)fprintf(stderr, "[ROOT4DUCKDB][%sERROR%s] %s\n", color, *color ? "\033[0m" : "",
+                  message ? message : "unknown error");
 }
 
 static void load_notice(const char* fmt, ...)
 {
+    if (!load_debug_enabled())
+    {
+        return;
+    }
     va_list args;
     va_start(args, fmt);
     (void)fprintf(stderr, "[ROOT4DUCKDB][LOAD] ");
     (void)vfprintf(stderr, fmt, args);
     (void)fprintf(stderr, "\n");
-    (void)fflush(stderr);
     va_end(args);
 }
 
@@ -143,6 +167,26 @@ static const char* base_name(const char* path)
 
     slash = strrchr(path, '/');
     return slash ? slash + 1 : path;
+}
+
+static const char* allocator_provider(const char* symbol)
+{
+    Dl_info info;
+    void* address = dlsym(RTLD_DEFAULT, symbol);
+    if (!address || !dladdr(address, &info) || !info.dli_fname || !*info.dli_fname)
+    {
+        return "unknown";
+    }
+    return base_name(info.dli_fname);
+}
+
+static void bootstrap_trace_library(const char* stage, const char* path)
+{
+    if (!load_debug_enabled())
+    {
+        return;
+    }
+    (void)fprintf(stderr, "[ROOT4DUCKDB][BOOTSTRAP] %s %s\n", stage, base_name(path));
 }
 
 static int starts_with(const char* value, const char* prefix)
@@ -397,7 +441,14 @@ static int run_tool(const char* program, const char* argument, char* output, siz
     if (spawn_status != 0)
     {
         close(pipe_fd[0]);
-        set_message(error, error_size, "cannot execute %s: %s", program, strerror(spawn_status));
+        if (spawn_status == ENOENT)
+        {
+            set_message(error, error_size, "%s not found: %s", program, strerror(spawn_status));
+        }
+        else
+        {
+            set_message(error, error_size, "cannot execute %s: %s", program, strerror(spawn_status));
+        }
         return 0;
     }
 
@@ -667,18 +718,28 @@ static int discover_runtime(struct root_runtime* runtime, char* error, size_t er
         }
     }
 
-    if (runtime_from_root_config("root-config", runtime, error, error_size) &&
-        validate_runtime(runtime, error, error_size))
+    char rootsys_error[8192] = "";
+    if (rootsys && *rootsys && error[0])
     {
-        return 1;
+        (void)snprintf(rootsys_error, sizeof(rootsys_error), "ROOTSYS=%s: %s", rootsys, error);
     }
 
-    set_message(error, error_size,
-                "ROOT4DuckDB could not discover a compatible ROOT runtime. "
-                "No ROOT installation path is compiled into the extension. "
-                "A compatible root-config must be discoverable through the "
-                "current process environment.");
+    if (runtime_from_root_config("root-config", runtime, error, error_size) &&
+        validate_runtime(runtime, error, error_size))
+        return 1;
 
+    char reason[8192];
+    (void)snprintf(reason, sizeof(reason), "%s", error[0] ? error : "root-config not found");
+    if (rootsys_error[0])
+    {
+        set_message(error, error_size, "ROOT %s required; root-config on PATH: %s; %s",
+                    ROOT4DUCKDB_BUILD_ROOT_VERSION, reason, rootsys_error);
+    }
+    else
+    {
+        set_message(error, error_size, "ROOT %s required; root-config on PATH: %s",
+                    ROOT4DUCKDB_BUILD_ROOT_VERSION, reason);
+    }
     return 0;
 }
 
@@ -808,12 +869,20 @@ static int read_elf_soname(const char* path, char* soname, size_t capacity, char
     }
 
     struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size < (off_t)sizeof(Elf64_Ehdr) || (uintmax_t)st.st_size > SIZE_MAX)
+    if (fstat(fd, &st) != 0 || st.st_size < (off_t)sizeof(Elf64_Ehdr))
     {
         set_message(error, error_size, "cannot inspect ROOT Core ELF %s", path);
         close(fd);
         return 0;
     }
+#if SIZE_MAX < UINTMAX_MAX
+    if ((uintmax_t)st.st_size > SIZE_MAX)
+    {
+        set_message(error, error_size, "ROOT Core ELF is too large to map: %s", path);
+        close(fd);
+        return 0;
+    }
+#endif
 
     const size_t size = (size_t)st.st_size;
     const unsigned char* data = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
@@ -840,7 +909,9 @@ static int read_elf_soname(const char* path, char* soname, size_t capacity, char
     for (size_t i = 0; i < header->e_phnum; ++i)
     {
         if (segments[i].p_type != PT_DYNAMIC)
+        {
             continue;
+        }
         if (!elf_range(size, segments[i].p_offset, segments[i].p_filesz) ||
             segments[i].p_filesz % sizeof(Elf64_Dyn) != 0)
             goto done;
@@ -849,14 +920,18 @@ static int read_elf_soname(const char* path, char* soname, size_t capacity, char
         break;
     }
     if (!dynamic)
+    {
         goto done;
+    }
 
     uint64_t string_address = 0, string_size = 0, name_offset = 0;
     int has_name = 0;
     for (size_t i = 0; i < count && dynamic[i].d_tag != DT_NULL; ++i)
     {
         if (dynamic[i].d_tag == DT_STRTAB)
+        {
             string_address = dynamic[i].d_un.d_ptr;
+        }
         else if (dynamic[i].d_tag == DT_STRSZ)
             string_size = dynamic[i].d_un.d_val;
         else if (dynamic[i].d_tag == DT_SONAME)
@@ -872,19 +947,27 @@ static int read_elf_soname(const char* path, char* soname, size_t capacity, char
         goto done;
     }
     if (!string_address || !string_size || name_offset >= string_size)
+    {
         goto done;
+    }
 
     for (size_t i = 0; i < header->e_phnum; ++i)
     {
         const Elf64_Phdr* segment = &segments[i];
         if (segment->p_type != PT_LOAD || string_address < segment->p_vaddr)
+        {
             continue;
+        }
         uint64_t displacement = string_address - segment->p_vaddr;
         if (displacement > segment->p_filesz || string_size > segment->p_filesz - displacement)
+        {
             continue;
+        }
         uint64_t offset = segment->p_offset + displacement;
         if (!elf_range(size, offset, string_size))
+        {
             continue;
+        }
         const char* name = (const char*)(data + offset + name_offset);
         const char* terminator = memchr(name, '\0', (size_t)(string_size - name_offset));
         if (!terminator || terminator == name || memchr(name, '/', (size_t)(terminator - name)) ||
@@ -899,7 +982,9 @@ static int read_elf_soname(const char* path, char* soname, size_t capacity, char
 done:
     (void)munmap((void*)data, size);
     if (!ok)
+    {
         set_message(error, error_size, "invalid or unreadable ROOT Core ELF SONAME: %s", path);
+    }
     return ok;
 }
 
@@ -965,7 +1050,9 @@ static int load_root_runtime(char* error, size_t error_size)
         {
             char soname[PATH_MAX];
             if (!read_elf_soname(path, soname, sizeof(soname), error, error_size))
+            {
                 return 0;
+            }
             if (soname[0])
             {
                 length = snprintf(path, sizeof(path), "%s/%s", runtime.libdir, soname);
@@ -976,7 +1063,8 @@ static int load_root_runtime(char* error, size_t error_size)
                 }
                 char resolved[PATH_MAX], resolved_dir[PATH_MAX];
                 if (!canonical_path(path, resolved, sizeof(resolved), error, error_size) ||
-                    !directory_name(resolved, resolved_dir, sizeof(resolved_dir)) || strcmp(resolved_dir, runtime.libdir) != 0)
+                    !directory_name(resolved, resolved_dir, sizeof(resolved_dir)) ||
+                    strcmp(resolved_dir, runtime.libdir) != 0)
                 {
                     set_message(error, error_size, "ROOT Core SONAME escapes selected installation: %s", soname);
                     return 0;
@@ -986,19 +1074,18 @@ static int load_root_runtime(char* error, size_t error_size)
         }
 
         load_notice("ROOT library: loading %s", path);
-        char stage[128];
-        (void)snprintf(stage, sizeof(stage), "before dlopen %s", base_name(path));
-        bootstrap_trace(stage);
+        bootstrap_trace_library("before dlopen", path);
         if (!dlopen_checked(path, libraries[i].flags, error, error_size))
         {
             return 0;
         }
-        (void)snprintf(stage, sizeof(stage), "after dlopen %s", base_name(path));
-        bootstrap_trace(stage);
+        bootstrap_trace_library("after dlopen", path);
     }
 
     if (!verify_loaded_root(&runtime, error, error_size))
+    {
         return 0;
+    }
     load_notice("ROOT: %zu libraries loaded", sizeof(libraries) / sizeof(libraries[0]));
     return 1;
 }
@@ -1183,7 +1270,7 @@ bool root_init_c_api(duckdb_extension_info info, struct duckdb_extension_access*
     }
 
     error[0] = '\0';
-    load_notice("START: initializing extension");
+    load_notice("START: initializing extension v%s", ROOT4DUCKDB_BUILD_VERSION);
     bootstrap_trace("root_init_c_api entered");
 
     const duckdb_ext_api_v1* api = access->get_api ?
@@ -1195,7 +1282,7 @@ bool root_init_c_api(duckdb_extension_info info, struct duckdb_extension_access*
     {
         set_message(error, sizeof(error), "ROOT4DuckDB C++ payload requires DuckDB %s; host is %s",
                     ROOT4DUCKDB_BUILD_DUCKDB_VERSION, host_version ? host_version : "unavailable");
-        load_notice("FAILED: %s", error);
+        load_failure(error);
         access->set_error(info, error);
         return false;
     }
@@ -1210,6 +1297,7 @@ bool root_init_c_api(duckdb_extension_info info, struct duckdb_extension_access*
     bootstrap_trace("runtime ready");
     if (!g_payload_init)
     {
+        load_failure("ROOT4DuckDB payload initialization function is unavailable");
         access->set_error(info, "ROOT4DuckDB payload initialization function is unavailable");
         return false;
     }
@@ -1219,6 +1307,7 @@ bool root_init_c_api(duckdb_extension_info info, struct duckdb_extension_access*
     if (lock_status != 0)
     {
         set_message(error, sizeof(error), "registration mutex lock failed: %s", strerror(lock_status));
+        load_failure(error);
         access->set_error(info, error);
         return false;
     }
@@ -1228,6 +1317,25 @@ bool root_init_c_api(duckdb_extension_info info, struct duckdb_extension_access*
     result = g_payload_init(info, access);
     bootstrap_trace("after payload init");
     load_notice("COMPLETE: %s", result ? "extension ready" : "registration failed");
+    if (result && (load_debug_enabled() || isatty(STDERR_FILENO)))
+    {
+        const char* malloc_provider = allocator_provider("malloc");
+        const char* free_provider = allocator_provider("free");
+        if (load_debug_enabled())
+        {
+            load_notice("Allocator: malloc=%s, free=%s", malloc_provider, free_provider);
+        }
+        else
+        {
+            (void)fprintf(stderr, "[ROOT4DUCKDB v%s] Ready | DuckDB %s | ROOT %s | Allocator: malloc=%s, free=%s\n",
+                          ROOT4DUCKDB_BUILD_VERSION, host_version, ROOT4DUCKDB_BUILD_ROOT_VERSION,
+                          malloc_provider, free_provider);
+        }
+    }
+    if (!result)
+    {
+        load_failure("payload registration failed; see DuckDB error for details");
+    }
 
     (void)pthread_mutex_unlock(&g_registration_mutex);
 

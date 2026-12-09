@@ -28,7 +28,7 @@ def load_config(path: str | Path) -> dict[str, Any]:
     base = config_path.parent
     project_dir = Path(_resolve(base, data.get("project_dir") or ".") or ".")
     data["project_dir"] = str(project_dir)
-    for key in ("workspace", "chunks_dir", "paths_file", "dictionary", "duckdb", "attach_sql", "compaction_sql"):
+    for key in ("workspace", "chunks_dir", "paths_file", "dictionary", "duckdb"):
         if key in data:
             data[key] = _resolve(base, data.get(key))
     data["workspace"] = data.get("workspace") or str((project_dir / "work" / "production").resolve())
@@ -81,20 +81,12 @@ def load_config(path: str | Path) -> dict[str, Any]:
         raise ValueError("ROOT + DuckDB + metadata budgets exceed memory_budget_bytes")
     iceberg = data.setdefault("iceberg", {})
     iceberg.setdefault("enabled", False)
-    iceberg.setdefault("require_compaction", True)
     if iceberg["enabled"]:
-        for key in ("catalog", "namespace", "prefix"):
-            if not iceberg.get(key):
-                raise ValueError(f"iceberg.{key} is required when Iceberg commit is enabled")
-        if not data.get("attach_sql"):
-            raise ValueError("attach_sql is required when Iceberg commit is enabled")
-        if iceberg["require_compaction"] and not data.get("compaction_sql"):
-            raise ValueError("compaction_sql is required for a production Iceberg commit")
+        raise ValueError("External SQL publication was removed; use native root_build_index. Distributed checkpoint import is not enabled.")
     dagster = data.setdefault("dagster", {})
     dagster.setdefault("job_name", "root4duckdb_production_job")
     dagster.setdefault("retries", 3)
     dagster.setdefault("retry_delay_seconds", 30)
-    dagster.setdefault("cleanup_orphans", False)
     return data
 
 
@@ -105,8 +97,5 @@ def artifact_paths(config: dict[str, Any]) -> dict[str, str]:
         "plan": str(workspace / "index-plan.json"),
         "chunk_inputs": str(workspace / "chunk-inputs"),
         "validation": str(workspace / "validation.json"),
-        "commit_status": str(workspace / "commit-status.json"),
-        "compact_status": str(workspace / "compact-status.json"),
-        "cleanup_status": str(workspace / "cleanup-status.json"),
         "backend_logs": str(workspace / "backend-logs"),
     }

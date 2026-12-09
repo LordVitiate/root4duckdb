@@ -53,6 +53,7 @@ class RootDirectFileScheduler
     uint64_t RetriedOpens() const;
     uint64_t OpenTimeUs() const;
     uint64_t CompletedFiles() const;
+    double Progress() const;
     uint64_t PhysicalReadCalls() const;
     uint64_t PhysicalReadBytes() const;
     uint64_t SkippedFiles() const;

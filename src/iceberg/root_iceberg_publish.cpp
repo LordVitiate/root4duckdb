@@ -1,5 +1,8 @@
 #include "root4duckdb/iceberg/root_iceberg_internal.hpp"
+#include "root4duckdb/core/root_lake_common.hpp"
+#include "root4duckdb/iceberg/root_iceberg_partition.hpp"
 #include "root4duckdb/index/root_index_pipeline_utils.hpp"
+#include "root4duckdb/index/root_index_schema.hpp"
 
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/connection.hpp"
@@ -9,17 +12,23 @@
 #include "iceberg/schema.h"
 #include "iceberg/schema_field.h"
 #include "iceberg/sort_order.h"
+#include "iceberg/snapshot.h"
 #include "iceberg/table.h"
+#include "iceberg/table_metadata.h"
 #include "iceberg/table_scan.h"
 #include "iceberg/type.h"
 #include "iceberg/update/fast_append.h"
+#include "iceberg/update/snapshot_manager.h"
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <limits>
 #include <memory>
+#include <map>
 #include <sstream>
 #include <string>
 #include <system_error>
@@ -53,106 +62,93 @@ using iceberg_internal::SqlCatalog;
 using iceberg_internal::SqlLiteral;
 using iceberg_internal::Take;
 
-std::shared_ptr<Type> DuckTypeToIceberg(std::string type)
+std::shared_ptr<Type> IndexTypeToIceberg(const std::string& type)
 {
-    StringUtil::Trim(type);
-    type = StringUtil::Upper(type);
-    if (type == "BOOLEAN")
-    {
-        return std::make_shared<iceberg::BooleanType>();
-    }
-    if (type == "TINYINT" || type == "SMALLINT" || type == "INTEGER")
-    {
-        return std::make_shared<iceberg::IntType>();
-    }
-    if (type == "UTINYINT" || type == "USMALLINT" || type == "UINTEGER" || type == "BIGINT" || type == "UBIGINT")
-    {
-        return std::make_shared<iceberg::LongType>();
-    }
-    if (type == "FLOAT" || type == "REAL")
-    {
-        return std::make_shared<iceberg::FloatType>();
-    }
-    if (type == "DOUBLE")
-    {
-        return std::make_shared<iceberg::DoubleType>();
-    }
-    if (StringUtil::StartsWith(type, "DECIMAL("))
-    {
-        const auto open = type.find('(');
-        const auto comma = type.find(',', open + 1);
-        const auto close = type.find(')', comma + 1);
-        if (comma == std::string::npos || close == std::string::npos)
-        {
-            throw InvalidInputException("Invalid DuckDB decimal type: " + type);
-        }
-        const auto precision = std::stoi(type.substr(open + 1, comma - open - 1));
-        const auto scale = std::stoi(type.substr(comma + 1, close - comma - 1));
-        return std::make_shared<iceberg::DecimalType>(precision, scale);
-    }
-    if (type == "DATE")
-    {
-        return std::make_shared<iceberg::DateType>();
-    }
-    if (type == "TIME" || StringUtil::StartsWith(type, "TIME("))
-    {
-        return std::make_shared<iceberg::TimeType>();
-    }
-    if (type == "TIMESTAMP" || type == "TIMESTAMP_S" || type == "TIMESTAMP_MS" || type == "TIMESTAMP_NS")
-    {
-        return std::make_shared<iceberg::TimestampType>();
-    }
-    if (type == "TIMESTAMPTZ" || type == "TIMESTAMP WITH TIME ZONE")
-    {
-        return std::make_shared<iceberg::TimestampTzType>();
-    }
-    if (type == "BLOB")
-    {
-        return std::make_shared<iceberg::BinaryType>();
-    }
-    if (type == "VARCHAR" || StringUtil::StartsWith(type, "VARCHAR("))
-    {
-        return std::make_shared<iceberg::StringType>();
-    }
-    if (type == "UUID")
-    {
-        return std::make_shared<iceberg::UuidType>();
-    }
-    throw NotImplementedException("Cannot publish DuckDB type to Iceberg yet: " + type);
+    if (type == "BOOLEAN") return std::make_shared<iceberg::BooleanType>();
+    if (type == "BIGINT") return std::make_shared<iceberg::LongType>();
+    if (type == "DOUBLE") return std::make_shared<iceberg::DoubleType>();
+    if (type == "BLOB") return std::make_shared<iceberg::BinaryType>();
+    if (type == "VARCHAR") return std::make_shared<iceberg::StringType>();
+    throw InvalidInputException("Unsupported ROOT index physical type: " + type);
 }
 
-struct InferredSchema
+struct IndexSchema
 {
     std::shared_ptr<Schema> schema;
     std::string name_mapping_json;
 };
 
-InferredSchema InferParquetSchema(ClientContext& context, const std::string& parquet_path)
+IndexSchema MakeIndexSchema(const std::string& table)
 {
-    Connection connection(*context.db);
-    auto result = connection.Query("DESCRIBE SELECT * FROM read_parquet(" + SqlLiteral(parquet_path) + ")");
-    if (result->HasError())
-    {
-        throw IOException("infer Parquet schema: " + result->GetError());
-    }
     std::vector<SchemaField> fields;
     nlohmann::json mapping = nlohmann::json::array();
-    fields.reserve(result->RowCount());
+    for (const auto& field : RootIndexFields(table))
+    {
+        fields.push_back(SchemaField::MakeOptional(field.id, field.name, IndexTypeToIceberg(field.PhysicalType())));
+        mapping.push_back({{"field-id", field.id}, {"names", nlohmann::json::array({field.name})}});
+    }
+    auto schema = Take(Schema::Make(std::move(fields), Schema::kInitialSchemaId, std::vector<int32_t>{}),
+                       "build ROOT index Iceberg schema");
+    return {std::shared_ptr<Schema>(std::move(schema)), mapping.dump()};
+}
+
+void ValidateIndexParquet(ClientContext& context, const std::string& table, const std::string& path)
+{
+    Connection connection(*context.db);
+    auto result = connection.Query("SELECT name, field_id, duckdb_type FROM parquet_schema(" + SqlLiteral(path) +
+                                   ") WHERE type IS NOT NULL");
+    if (result->HasError())
+    {
+        throw IOException("Read ROOT index Parquet schema: " + result->GetError());
+    }
+    const auto& expected = RootIndexFields(table);
+    if (result->RowCount() != expected.size())
+    {
+        throw IOException("ROOT index Parquet column count mismatch: " + path);
+    }
+    size_t index = 0;
     for (const auto& row : *result)
     {
-        const auto name = row.GetBaseValue(0).ToString();
-        const auto type = row.GetBaseValue(1).ToString();
-        const int32_t field_id = static_cast<int32_t>(fields.size() + 1);
-        fields.push_back(SchemaField::MakeOptional(field_id, name, DuckTypeToIceberg(type)));
-        mapping.push_back({{"field-id", field_id}, {"names", nlohmann::json::array({name})}});
+        const auto& field = expected.at(index++);
+        const auto id = row.GetBaseValue(1);
+        if (row.GetBaseValue(0).ToString() != field.name || id.IsNull() ||
+            id.GetValue<int64_t>() != field.id || row.GetBaseValue(2).ToString() != field.PhysicalType())
+        {
+            throw IOException("ROOT index Parquet field contract mismatch: " + path + ": " + field.name);
+        }
     }
-    if (fields.empty())
+}
+
+std::vector<std::string> ListCommittedParts(const fs::path& staging, const std::string& filename)
+{
+    std::vector<std::string> result;
+    const auto parts = staging / "parts";
+    if (!fs::is_directory(parts))
     {
-        throw IOException("Parquet metadata part has no columns: " + parquet_path);
+        return result;
     }
-    auto schema_unique = Take(Schema::Make(std::move(fields), Schema::kInitialSchemaId, std::vector<int32_t>{}),
-                              "build Iceberg schema from Parquet");
-    return {std::shared_ptr<Schema>(std::move(schema_unique)), mapping.dump()};
+    for (const auto& worker : fs::directory_iterator(parts))
+    {
+        if (!worker.is_directory() || worker.is_symlink())
+        {
+            continue;
+        }
+        for (const auto& segment : fs::directory_iterator(worker.path()))
+        {
+            const auto name = segment.path().filename().string();
+            if (!segment.is_directory() || segment.is_symlink() || name.rfind("segment-", 0) != 0)
+            {
+                continue;
+            }
+            const auto parquet = segment.path() / filename;
+            if (fs::is_regular_file(parquet))
+            {
+                result.push_back(parquet.string());
+            }
+        }
+    }
+    std::sort(result.begin(), result.end());
+    return result;
 }
 
 uint64_t ParquetRowCount(ClientContext& context, const std::string& parquet_path)
@@ -171,15 +167,68 @@ uint64_t ParquetRowCount(ClientContext& context, const std::string& parquet_path
     return chunk->GetValue(0, 0).GetValue<uint64_t>();
 }
 
+void PopulateFileMetrics(ClientContext& context, const std::string& table, const std::string& path, DataFile& file)
+{
+    Connection connection(*context.db);
+    auto result = connection.Query("SELECT path_in_schema, sum(num_values)::BIGINT, "
+                                   "sum(total_compressed_size)::BIGINT, "
+                                   "CASE WHEN count(stats_null_count)=count(*) THEN sum(stats_null_count)::BIGINT END "
+                                   "FROM parquet_metadata(" + SqlLiteral(path) + ") GROUP BY path_in_schema");
+    if (result->HasError())
+    {
+        throw IOException("Read ROOT index Parquet metrics: " + result->GetError());
+    }
+    const auto& fields = RootIndexFields(table);
+    for (const auto& row : *result)
+    {
+        const auto name = row.GetBaseValue(0).ToString();
+        const auto field = std::find_if(fields.begin(), fields.end(),
+                                        [&](const auto& entry) { return entry.name == name; });
+        if (field == fields.end())
+        {
+            throw IOException("Unexpected ROOT index Parquet metrics column: " + name);
+        }
+        const auto values = row.GetBaseValue(1).GetValue<int64_t>();
+        const auto bytes = row.GetBaseValue(2).GetValue<int64_t>();
+        if (values != file.record_count || bytes < 0)
+        {
+            throw IOException("Invalid ROOT index Parquet metrics: " + name);
+        }
+        file.value_counts.emplace(field->id, values);
+        file.column_sizes.emplace(field->id, bytes);
+        const auto nulls = row.GetBaseValue(3);
+        if (!nulls.IsNull())
+        {
+            const auto count = nulls.GetValue<int64_t>();
+            if (count < 0 || count > values)
+            {
+                throw IOException("Invalid ROOT index Parquet null count: " + name);
+            }
+            file.null_value_counts.emplace(field->id, count);
+        }
+    }
+    if (const auto* field = RootIndexPartitionField(table); field && file.record_count > 0)
+    {
+        const auto& values = file.partition.values();
+        if (values.size() == 1 && !values.front().IsNull())
+        {
+            const auto bound = Take(values.front().Serialize(), "serialize ROOT index partition bound");
+            file.lower_bounds.emplace(field->id, bound);
+            file.upper_bounds.emplace(field->id, bound);
+        }
+    }
+}
+
 std::shared_ptr<Table> GetOrCreateTable(const std::shared_ptr<SqlCatalog>& catalog, const TableIdentifier& identifier,
-                                        const InferredSchema& inferred, const std::string& table_location)
+                                        const IndexSchema& inferred, const std::string& table_location)
 {
     const auto exists = Take(catalog->TableExists(identifier), "check Iceberg table " + identifier.ToString());
     if (exists)
     {
         auto table = Take(catalog->LoadTable(identifier), "load Iceberg table " + identifier.ToString());
         auto current_schema = Take(table->schema(), "load schema for " + identifier.ToString());
-        if (!current_schema->SameSchema(*inferred.schema))
+        if (table->metadata()->format_version != 2 ||
+            !current_schema->SameSchema(*inferred.schema))
         {
             throw IOException("Iceberg schema mismatch for " + identifier.ToString() +
                               "; automatic unsafe schema replacement is forbidden");
@@ -191,59 +240,182 @@ std::shared_ptr<Table> GetOrCreateTable(const std::shared_ptr<SqlCatalog>& catal
         {"schema.name-mapping.default", inferred.name_mapping_json},
         {"root4duckdb.catalog-format", "iceberg-sqlite-v1"},
     };
-    return Take(catalog->CreateTable(identifier, inferred.schema, PartitionSpec::Unpartitioned(), SortOrder::Unsorted(),
-                                     table_location, properties),
-                "create Iceberg table " + identifier.ToString());
+    static_assert(iceberg::TableMetadata::kDefaultTableFormatVersion == 2,
+                  "Review native SqlCatalog creation when changing the default Iceberg format");
+    auto table = Take(catalog->CreateTable(identifier, inferred.schema,
+                                          MakeRootIndexPartitionSpec(identifier.name, *inferred.schema),
+                                          SortOrder::Unsorted(), table_location, properties),
+                      "create Iceberg table " + identifier.ToString());
+    if (table->metadata()->format_version != 2 ||
+        !Take(table->schema(), "verify created Iceberg schema")->SameSchema(*inferred.schema))
+    {
+        throw IOException("Unexpected Iceberg table format or schema: " + identifier.ToString());
+    }
+    return table;
 }
 
-RootIcebergTableCommit AppendParquet(ClientContext& context, const std::shared_ptr<SqlCatalog>& catalog,
-                                     const std::string& catalog_root, const std::string& root_snapshot_id,
-                                     const std::string& table_name, const std::string& source_parquet)
+void ProtectSnapshot(Table& table, const std::string& root_snapshot_id, int64_t snapshot_id)
 {
-    if (!fs::is_regular_file(source_parquet))
+    const auto tag = "root4duckdb-generation-" + root_snapshot_id;
+    const auto& refs = table.metadata()->refs;
+    const auto existing = refs.find(tag);
+    if (existing == refs.end())
     {
-        throw IOException("Missing Parquet metadata part for Iceberg table " + table_name + ": " + source_parquet);
+        auto manager = Take(table.NewSnapshotManager(), "protect ROOT generation snapshot");
+        manager->CreateTag(tag, snapshot_id);
+        manager->SetMaxRefAgeMs(tag, std::numeric_limits<int64_t>::max());
+        Ensure(manager->CheckErrors(), "validate ROOT generation tag");
+        Ensure(manager->Commit(), "commit ROOT generation tag");
+        Ensure(table.Refresh(), "refresh tagged Iceberg snapshot");
     }
-    const auto inferred = InferParquetSchema(context, source_parquet);
+    else if (existing->second->type() != iceberg::SnapshotRefType::kTag ||
+             existing->second->snapshot_id != snapshot_id ||
+             existing->second->max_ref_age_ms() != std::numeric_limits<int64_t>::max())
+    {
+        throw IOException("Conflicting Iceberg generation tag: " + tag);
+    }
+}
+
+std::vector<RootIcebergTableCommit> ReuseParentTables(ClientContext& context,
+                                                     const std::shared_ptr<SqlCatalog>& catalog,
+                                                     const std::string& catalog_root, const fs::path& staging,
+                                                     const std::string& generation)
+{
+    Connection connection(*context.db);
+    auto parent_query = connection.Query("SELECT DISTINCT parent_root_snapshot_id FROM read_parquet(" +
+                                         SqlLiteral((staging / "root_path_sources.parquet").string()) + ")");
+    EnsureQueryOK(*parent_query, "resolve reused ROOT generation parent");
+    if (parent_query->RowCount() != 1)
+    {
+        throw IOException("Missing or ambiguous reused ROOT generation parent");
+    }
+    const auto parent = parent_query->Fetch()->GetValue(0, 0).ToString();
+    if (parent.empty())
+    {
+        throw IOException("Cannot publish empty ROOT fragments without a parent");
+    }
+    auto committed = connection.Query("SELECT count(*) FROM " + RootIcebergRelation(catalog_root, "commits") +
+                                      " WHERE state='COMMITTED' AND root_snapshot_id=" + SqlLiteral(parent));
+    EnsureQueryOK(*committed, "validate reused ROOT generation parent");
+    if (committed->Fetch()->GetValue(0, 0).GetValue<uint64_t>() != 1)
+    {
+        throw IOException("Reused ROOT generation parent is not committed");
+    }
+    auto mapping = connection.Query("SELECT table_name,iceberg_snapshot_id,record_count FROM " +
+                                    RootIcebergRelation(catalog_root, "snapshots") + " WHERE root_snapshot_id=" +
+                                    SqlLiteral(parent) + " AND table_name IN ('files','schemas','access','baskets')");
+    EnsureQueryOK(*mapping, "resolve reused Iceberg table snapshots");
+    std::map<std::string, RootIcebergTableCommit> unique;
+    for (const auto& row : *mapping)
+    {
+        RootIcebergTableCommit out;
+        out.table_name = row.GetBaseValue(0).ToString();
+        out.iceberg_snapshot_id = row.GetBaseValue(1).GetValue<int64_t>();
+        out.record_count = row.GetBaseValue(2).GetValue<uint64_t>();
+        auto table = Take(catalog->LoadTable(TableIdentifier{Namespace{{"root_index"}}, out.table_name}),
+                          "load reused Iceberg metadata table");
+        std::shared_ptr<iceberg::Snapshot> snapshot;
+        for (const auto& candidate : table->snapshots())
+        {
+            if (candidate->snapshot_id == out.iceberg_snapshot_id)
+            {
+                snapshot = candidate;
+                break;
+            }
+        }
+        if (!snapshot)
+        {
+            throw IOException("Reused Iceberg snapshot no longer exists: " + out.table_name);
+        }
+        ProtectSnapshot(*table, generation, out.iceberg_snapshot_id);
+        out.metadata_location = std::string(table->metadata_file_location());
+        out.manifest_list = snapshot->manifest_list;
+        if (!unique.emplace(out.table_name, out).second)
+        {
+            throw IOException("Duplicate reused Iceberg snapshot mapping: " + out.table_name);
+        }
+    }
+    std::vector<RootIcebergTableCommit> result;
+    for (const auto* name : {"files", "schemas", "access", "baskets"})
+    {
+        if (!unique.count(name))
+        {
+            throw IOException("Incomplete reused Iceberg snapshot mapping");
+        }
+        result.push_back(unique.at(name));
+    }
+    return result;
+}
+
+RootIcebergTableCommit AppendParquetFiles(ClientContext& context, const std::shared_ptr<SqlCatalog>& catalog,
+                                          const std::string& catalog_root, const std::string& root_snapshot_id,
+                                          const std::string& table_name,
+                                          const std::vector<std::string>& input_parquets)
+{
+    if (input_parquets.empty())
+    {
+        throw IOException("Missing Parquet metadata parts for Iceberg table " + table_name);
+    }
+    for (const auto& source : input_parquets)
+    {
+        if (!fs::is_regular_file(source))
+        {
+            throw IOException("Missing Parquet metadata part for Iceberg table " + table_name + ": " + source);
+        }
+    }
+    for (const auto& source : input_parquets)
+    {
+        ValidateIndexParquet(context, table_name, source);
+    }
+    const auto inferred = MakeIndexSchema(table_name);
     const TableIdentifier identifier{Namespace{{"root_index"}}, table_name};
     const auto table_path = fs::path(AbsolutePath(catalog_root)) / "warehouse" / "root_index" / table_name;
     EnsureDirectory(table_path / "metadata");
     const auto data_path = table_path / "data";
     EnsureDirectory(data_path);
-    const auto destination = data_path / (root_snapshot_id + "-" + fs::path(source_parquet).filename().string());
-    std::error_code error;
-    const auto source_hash = FileContentFingerprint(source_parquet);
-    if (fs::exists(destination))
-    {
-        if (FileContentFingerprint(destination.string()) != source_hash)
-        {
-            throw IOException("Existing immutable Iceberg data file differs from staged content: " +
-                              destination.string());
-        }
-    }
-    else
-    {
-        const fs::path pending = destination.string() + ".pending";
-        fs::remove(pending, error);
-        if (error)
-        {
-            throw IOException("Remove abandoned Iceberg pending copy: " + error.message());
-        }
-        fs::copy_file(source_parquet, pending, fs::copy_options::none, error);
-        if (error)
-        {
-            throw IOException("Copy Iceberg data file to staging: " + error.message());
-        }
-        if (FileContentFingerprint(pending.string()) != source_hash)
-        {
-            throw IOException("Iceberg staged data file checksum mismatch: " + pending.string());
-        }
-        fs::rename(pending, destination);
-    }
     auto table = GetOrCreateTable(catalog, identifier, inferred, FileUri(table_path.string()));
-    auto make_commit = [&](uint64_t rows)
+    const auto spec = EnsureRootIndexPartitionSpec(table_name, *table);
+    const auto parts = PrepareRootIndexPartitions(context, table_name, input_parquets);
+    std::vector<std::string> source_parquets;
+    source_parquets.reserve(parts.size());
+    for (const auto& part : parts)
     {
-        auto snapshot = Take(table->current_snapshot(), "load current snapshot for " + identifier.ToString());
+        ValidateIndexParquet(context, table_name, part.path);
+        source_parquets.push_back(part.path);
+    }
+    const std::string generation_key = "root4duckdb.generation-id";
+    const auto find_generation = [&]() -> std::shared_ptr<iceberg::Snapshot>
+    {
+        std::shared_ptr<iceberg::Snapshot> found;
+        for (const auto& snapshot : table->snapshots())
+        {
+            const auto marker = snapshot->summary.find(generation_key);
+            if (marker == snapshot->summary.end() || marker->second != root_snapshot_id)
+            {
+                continue;
+            }
+            if (found)
+            {
+                throw IOException("Duplicate Iceberg generation snapshot: " + identifier.ToString());
+            }
+            found = snapshot;
+        }
+        return found;
+    };
+    const auto destination_for = [&](idx_t i)
+    {
+        const auto basename = fs::path(source_parquets.at(i)).filename().string();
+        return data_path / (source_parquets.size() == 1
+                                ? root_snapshot_id + "-" + basename
+                                : root_snapshot_id + "-part-" + std::to_string(i) + "-" + basename);
+    };
+    const auto make_commit = [&](const std::shared_ptr<iceberg::Snapshot>& snapshot, uint64_t rows)
+    {
+        if (!snapshot)
+        {
+            throw IOException("Iceberg generation snapshot not found: " + identifier.ToString());
+        }
+        ProtectSnapshot(*table, root_snapshot_id, snapshot->snapshot_id);
         RootIcebergTableCommit out;
         out.table_name = table_name;
         out.iceberg_snapshot_id = snapshot->snapshot_id;
@@ -252,37 +424,134 @@ RootIcebergTableCommit AppendParquet(ClientContext& context, const std::shared_p
         out.record_count = rows;
         return out;
     };
-    const auto uri = FileUri(destination.string());
-    if (table->current_snapshot())
+
+    if (const auto recovered = find_generation())
     {
-        auto scan_builder = Take(table->NewScan(), "scan existing Iceberg files for " + identifier.ToString());
-        auto scan = Take(scan_builder->Build(), "build existing Iceberg scan for " + identifier.ToString());
-        for (const auto& task : Take(scan->PlanFiles(), "plan existing Iceberg files for " + identifier.ToString()))
+        auto scan_builder = Take(table->NewScan(), "scan recovered Iceberg generation");
+        scan_builder->UseSnapshot(recovered->snapshot_id);
+        auto scan = Take(scan_builder->Build(), "build recovered Iceberg scan");
+        std::unordered_map<std::string, idx_t> expected;
+        for (idx_t i = 0; i < source_parquets.size(); ++i)
         {
-            if (task && task->data_file() && task->data_file()->file_path == uri)
+            if (!expected.emplace(FileUri(destination_for(i).string()), i).second)
             {
-                const auto& existing = *task->data_file();
-                if (existing.file_size_in_bytes != static_cast<int64_t>(fs::file_size(destination)))
-                {
-                    throw IOException("Committed Iceberg data file size changed: " + destination.string());
-                }
-                return make_commit(static_cast<uint64_t>(existing.record_count));
+                throw IOException("Duplicate expected Iceberg data file");
             }
         }
+        const auto prefix = FileUri(data_path.string()) + "/" + root_snapshot_id + "-";
+        uint64_t rows = 0;
+        for (const auto& task : Take(scan->PlanFiles(), "plan recovered Iceberg generation"))
+        {
+            if (!task || !task->data_file())
+            {
+                throw IOException("Invalid recovered Iceberg data file");
+            }
+            const auto& file = *task->data_file();
+            if (file.file_path.rfind(prefix, 0) != 0)
+            {
+                continue;
+            }
+            const auto found = expected.find(file.file_path);
+            if (found == expected.end() || !task->delete_files().empty())
+            {
+                throw IOException("Unexpected data file in recovered Iceberg generation: " + file.file_path);
+            }
+            const auto destination = destination_for(found->second);
+            if (file.partition_spec_id != spec->spec_id() || !(file.partition == parts.at(found->second).partition) ||
+                file.record_count < 0 || file.file_size_in_bytes < 0 ||
+                static_cast<uint64_t>(file.record_count) > std::numeric_limits<uint64_t>::max() - rows ||
+                !fs::is_regular_file(destination) ||
+                fs::file_size(destination) != static_cast<uint64_t>(file.file_size_in_bytes) ||
+                ParquetRowCount(context, destination.string()) != static_cast<uint64_t>(file.record_count) ||
+                FileContentFingerprint(destination.string()) !=
+                    FileContentFingerprint(source_parquets.at(found->second)))
+            {
+                throw IOException("Recovered Iceberg data file differs from staged content: " + file.file_path);
+            }
+            rows += static_cast<uint64_t>(file.record_count);
+            expected.erase(found);
+        }
+        if (!expected.empty())
+        {
+            throw IOException("Incomplete recovered Iceberg generation: " + identifier.ToString());
+        }
+        return make_commit(recovered, rows);
     }
-    auto append = Take(table->NewFastAppend(), "create FastAppend for " + identifier.ToString());
-    auto data_file = std::make_shared<DataFile>();
-    data_file->file_path = FileUri(destination.string());
-    data_file->file_format = FileFormatType::kParquet;
-    data_file->record_count = static_cast<int64_t>(ParquetRowCount(context, destination.string()));
-    data_file->file_size_in_bytes = static_cast<int64_t>(fs::file_size(destination));
-    data_file->partition_spec_id = PartitionSpec::kInitialSpecId;
-    data_file->sort_order_id = SortOrder::kUnsortedOrderId;
-    append->AppendFile(data_file);
-    Ensure(append->CheckErrors(), "append Iceberg data file for " + identifier.ToString());
-    Ensure(append->Commit(), "commit FastAppend for " + identifier.ToString());
+
+    std::vector<std::shared_ptr<DataFile>> data_files;
+    data_files.reserve(source_parquets.size());
+    uint64_t total_rows = 0;
+    for (idx_t i = 0; i < source_parquets.size(); ++i)
+    {
+        const auto& source = source_parquets[i];
+        const auto destination = destination_for(i);
+        const auto source_hash = FileContentFingerprint(source);
+        std::error_code error;
+        if (fs::exists(destination))
+        {
+            if (FileContentFingerprint(destination.string()) != source_hash)
+            {
+                throw IOException("Existing immutable Iceberg data file differs from staged content: " +
+                                  destination.string());
+            }
+        }
+        else
+        {
+            const fs::path pending = destination.string() + ".pending";
+            fs::remove(pending, error);
+            if (error)
+            {
+                throw IOException("Remove abandoned Iceberg pending copy: " + error.message());
+            }
+            fs::copy_file(source, pending, fs::copy_options::none, error);
+            if (error)
+            {
+                throw IOException("Copy Iceberg data file to staging: " + error.message());
+            }
+            if (FileContentFingerprint(pending.string()) != source_hash)
+            {
+                throw IOException("Iceberg staged data file checksum mismatch: " + pending.string());
+            }
+            fs::rename(pending, destination);
+        }
+        const auto rows = ParquetRowCount(context, destination.string());
+        const auto bytes = fs::file_size(destination);
+        if (rows > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) ||
+            bytes > static_cast<uintmax_t>(std::numeric_limits<int64_t>::max()) ||
+            rows > std::numeric_limits<uint64_t>::max() - total_rows)
+        {
+            throw IOException("Iceberg data-file metadata exceeds supported integer range: " + destination.string());
+        }
+        total_rows += rows;
+        auto data_file = std::make_shared<DataFile>();
+        data_file->file_path = FileUri(destination.string());
+        data_file->file_format = FileFormatType::kParquet;
+        data_file->record_count = static_cast<int64_t>(rows);
+        data_file->file_size_in_bytes = static_cast<int64_t>(bytes);
+        data_file->partition_spec_id = spec->spec_id();
+        data_file->partition = parts.at(i).partition;
+        data_file->sort_order_id = SortOrder::kUnsortedOrderId;
+        PopulateFileMetrics(context, table_name, destination.string(), *data_file);
+        data_files.push_back(std::move(data_file));
+    }
+
+    auto fast_append = Take(table->NewFastAppend(), "create FastAppend for " + identifier.ToString());
+    fast_append->Set(generation_key, root_snapshot_id);
+    for (const auto& data_file : data_files)
+    {
+        fast_append->AppendFile(data_file);
+    }
+    Ensure(fast_append->CheckErrors(), "append Iceberg data files for " + identifier.ToString());
+    Ensure(fast_append->Commit(), "commit FastAppend for " + identifier.ToString());
     Ensure(table->Refresh(), "refresh Iceberg table " + identifier.ToString());
-    return make_commit(static_cast<uint64_t>(data_file->record_count));
+    return make_commit(find_generation(), total_rows);
+}
+
+RootIcebergTableCommit AppendParquet(ClientContext& context, const std::shared_ptr<SqlCatalog>& catalog,
+                                     const std::string& catalog_root, const std::string& root_snapshot_id,
+                                     const std::string& table_name, const std::string& source_parquet)
+{
+    return AppendParquetFiles(context, catalog, catalog_root, root_snapshot_id, table_name, {source_parquet});
 }
 
 void WriteSnapshotsParquet(ClientContext& context, const std::string& path, const std::string& root_snapshot_id,
@@ -332,9 +601,10 @@ void WriteSnapshotsParquet(ClientContext& context, const std::string& path, cons
     }
     const auto sql = "COPY (SELECT col0::VARCHAR AS root_snapshot_id, col1::VARCHAR AS table_name, "
                      "col2::BIGINT AS iceberg_snapshot_id, col3::VARCHAR AS metadata_location, "
-                     "col4::VARCHAR AS manifest_list, col5::UBIGINT AS record_count "
+                     "col4::VARCHAR AS manifest_list, col5::BIGINT AS record_count "
                      "FROM (VALUES " +
-                     values.str() + ")) TO " + SqlLiteral(pending) + " (FORMAT PARQUET, COMPRESSION ZSTD)";
+                     values.str() + ")) TO " + SqlLiteral(pending) + " (FORMAT PARQUET, COMPRESSION ZSTD, " +
+                     RootIndexFieldIdsSQL("snapshots") + ")";
     auto result = connection.Query(sql);
     if (result->HasError())
     {
@@ -381,7 +651,7 @@ void WriteCommitParquet(ClientContext& context, const std::string& path, const s
                      SqlLiteral(manifest_fingerprint) + "::VARCHAR AS manifest_fingerprint, " +
                      SqlLiteral(dictionary_fingerprint) + "::VARCHAR AS dictionary_fingerprint, " +
                      std::to_string(now_ns) + "::BIGINT AS committed_at_ns) TO " + SqlLiteral(pending) +
-                     " (FORMAT PARQUET, COMPRESSION ZSTD)";
+                     " (FORMAT PARQUET, COMPRESSION ZSTD, " + RootIndexFieldIdsSQL("commits") + ")";
     auto result = connection.Query(sql);
     if (result->HasError())
     {
@@ -392,11 +662,10 @@ void WriteCommitParquet(ClientContext& context, const std::string& path, const s
 
 } // namespace
 
-RootIcebergCommitResult PublishRootIndexStagingToIceberg(ClientContext& context, const std::string& catalog_root,
-                                                         const std::string& root_snapshot_id,
-                                                         const std::string& staging_dir,
-                                                         const std::string& manifest_fingerprint,
-                                                         const std::string& dictionary_fingerprint)
+RootIcebergCommitResult PublishRootIndexStagingToIceberg(
+    ClientContext& context, const std::string& catalog_root, const std::string& root_snapshot_id,
+    const std::string& staging_dir, const std::string& manifest_fingerprint, const std::string& dictionary_fingerprint,
+    const std::function<void(uint64_t, uint64_t)>& progress)
 {
     if (catalog_root.empty())
     {
@@ -419,35 +688,73 @@ RootIcebergCommitResult PublishRootIndexStagingToIceberg(ClientContext& context,
     RootIcebergCommitResult result;
     result.catalog_root = root.string();
     result.root_snapshot_id = root_snapshot_id;
-    const std::vector<std::pair<std::string, std::string>> base_parts{
-        {"files", (staging / "root_files.parquet").string()},
-        {"schemas", (staging / "root_schemas.parquet").string()},
-        {"access", (staging / "root_access_levels.parquet").string()},
-        {"baskets", (staging / "root_baskets.parquet").string()},
-    };
-    for (const auto& [table_name, parquet] : base_parts)
+    const auto paths_part = staging / "root_path_sources.parquet";
+    const auto members_part = staging / "root_generation_sources.parquet";
+    const uint64_t total_steps = 6 + static_cast<uint64_t>(fs::exists(paths_part)) +
+                                static_cast<uint64_t>(fs::exists(members_part));
+    uint64_t completed_steps = 0;
+    const auto advance = [&](const std::string& table_name)
     {
-        result.tables.push_back(AppendParquet(context, catalog, root.string(), root_snapshot_id, table_name, parquet));
+        if (progress)
+        {
+            progress(++completed_steps, total_steps);
+        }
         const auto* failpoint = std::getenv("ROOT4DUCKDB_TEST_FAIL_AFTER_ICEBERG_TABLE");
         if (failpoint && table_name == failpoint)
         {
             throw IOException("Test interruption after committed Iceberg table " + table_name);
         }
+    };
+    const std::vector<std::pair<std::string, std::vector<std::string>>> base_parts{
+        {"files", ListCommittedParts(staging, "root_files.parquet")},
+        {"schemas", {(staging / "root_schemas.parquet").string()}},
+        {"access", {(staging / "root_access_levels.parquet").string()}},
+        {"baskets", ListCommittedParts(staging, "root_baskets.parquet")},
+    };
+    if (base_parts.front().second.empty())
+    {
+        if (!base_parts.back().second.empty() || !fs::is_regular_file(members_part))
+        {
+            throw IOException("Incomplete ROOT metadata parts");
+        }
+        result.tables = ReuseParentTables(context, catalog, root.string(), staging, root_snapshot_id);
+        for (const auto& table : result.tables)
+        {
+            advance(table.table_name);
+        }
     }
-    const auto paths_part = staging / "root_path_sources.parquet";
+    else
+    {
+        for (const auto& [table_name, parquet] : base_parts)
+        {
+            result.tables.push_back(
+                AppendParquetFiles(context, catalog, root.string(), root_snapshot_id, table_name, parquet));
+            advance(table_name);
+        }
+    }
+    if (fs::is_regular_file(members_part))
+    {
+        result.tables.push_back(
+            AppendParquet(context, catalog, root.string(), root_snapshot_id, "generation_sources",
+                          members_part.string()));
+        advance("generation_sources");
+    }
     if (fs::exists(paths_part))
     {
         result.tables.push_back(
             AppendParquet(context, catalog, root.string(), root_snapshot_id, "path_sources", paths_part.string()));
+        advance("path_sources");
     }
     const auto snapshots_part = (staging / "root_iceberg_snapshots.parquet").string();
     WriteSnapshotsParquet(context, snapshots_part, root_snapshot_id, result.tables);
     result.tables.push_back(
         AppendParquet(context, catalog, root.string(), root_snapshot_id, "snapshots", snapshots_part));
+    advance("snapshots");
     // COMMITTED is deliberately last: it is the reader visibility boundary.
     const auto commits_part = (staging / "root_iceberg_commits.parquet").string();
     WriteCommitParquet(context, commits_part, root_snapshot_id, manifest_fingerprint, dictionary_fingerprint);
     result.tables.push_back(AppendParquet(context, catalog, root.string(), root_snapshot_id, "commits", commits_part));
+    advance("commits");
     return result;
 }
 

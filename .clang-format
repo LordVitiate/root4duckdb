@@ -13,8 +13,8 @@ AllowShortFunctionsOnASingleLine: None
 AllowShortIfStatementsOnASingleLine: Never
 AllowShortLoopsOnASingleLine: false
 InsertBraces: true
-BinPackArguments: true
-BinPackParameters: true
+BinPackArguments: false
+BinPackParameters: false
 SortIncludes: Never
 SpaceBeforeParens: ControlStatements
 AllowShortLambdasOnASingleLine: None

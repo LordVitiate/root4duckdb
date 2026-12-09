@@ -75,6 +75,26 @@ bool FixedPrimitiveWidth(TStreamerElement* element, uint32_t& width, std::string
     return true;
 }
 
+bool FixedStreamerWidth(TStreamerElement* element, uint32_t& width, std::string& reason)
+{
+    if (element && element->IsBase())
+    {
+        std::string base_type = TrimType(element->GetTypeName() ? element->GetTypeName() : "");
+        if (base_type.empty() || base_type == "BASE")
+        {
+            base_type = TrimType(element->GetName() ? element->GetName() : "");
+        }
+        if (base_type != "TObject")
+        {
+            reason = "unsupported base class: " + base_type;
+            return false;
+        }
+        width = 10;
+        return true;
+    }
+    return FixedPrimitiveWidth(element, width, reason);
+}
+
 bool ResolveSerializedNestedFixedLayout(const SerializedReadPlan& plan, int32_t element_version,
                                         SerializedEntryLayout& resolved_layout, std::string& failure_reason)
 {
@@ -125,35 +145,16 @@ bool ResolveSerializedNestedMemberWiseStride(const SerializedReadPlan& plan, int
             failure_reason = "nested member-wise element contains invalid streamer metadata";
             return false;
         }
-        uint64_t width = 0;
-        if (element->IsBase())
+        uint32_t width = 0;
+        std::string width_reason;
+        if (!FixedStreamerWidth(element, width, width_reason))
         {
-            std::string base_type = TrimType(element->GetTypeName() ? element->GetTypeName() : "");
-            if (base_type.empty() || base_type == "BASE")
-            {
-                base_type = TrimType(element->GetName() ? element->GetName() : "");
-            }
-            if (base_type != "TObject")
-            {
-                failure_reason = "nested member-wise element has unsupported base: " + base_type;
-                return false;
-            }
-            width = 10;
+            failure_reason = "nested member-wise stride is not fixed: " + width_reason;
+            return false;
         }
-        else
+        if (!element->IsBase() && plan.nested_member_name == element->GetName())
         {
-            uint32_t primitive_width = 0;
-            std::string width_reason;
-            if (!FixedPrimitiveWidth(element, primitive_width, width_reason))
-            {
-                failure_reason = "nested member-wise stride is not fixed: " + width_reason;
-                return false;
-            }
-            width = primitive_width;
-            if (plan.nested_member_name == element->GetName())
-            {
-                target_seen = true;
-            }
+            target_seen = true;
         }
         if (stride > std::numeric_limits<uint64_t>::max() - width)
         {
@@ -203,29 +204,9 @@ bool ResolveSerializedFixedLayout(const SerializedReadPlan& plan, int32_t elemen
             target = element;
             break;
         }
-        if (element->IsBase())
-        {
-            std::string base_type = TrimType(element->GetTypeName() ? element->GetTypeName() : "");
-            if (base_type.empty() || base_type == "BASE")
-            {
-                base_type = TrimType(element->GetName() ? element->GetName() : "");
-            }
-            if (base_type != "TObject")
-            {
-                failure_reason = "unsupported base class before versioned fixed member: " + base_type;
-                return false;
-            }
-            if (prefix_width > std::numeric_limits<uint32_t>::max() - 10U)
-            {
-                failure_reason = "versioned fixed member prefix exceeds 32-bit offset";
-                return false;
-            }
-            prefix_width += 10;
-            continue;
-        }
         uint32_t element_width = 0;
         std::string width_reason;
-        if (!FixedPrimitiveWidth(element, element_width, width_reason))
+        if (!FixedStreamerWidth(element, element_width, width_reason))
         {
             failure_reason = "versioned fixed member prefix is not arithmetic: " + width_reason;
             return false;

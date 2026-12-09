@@ -44,8 +44,11 @@ done
 }
 [[ "$CHUNK_ID" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "invalid chunk id: $CHUNK_ID" >&2; exit 2; }
 DUCKDB_BIN="${DUCKDB_BIN:-$PROJECT_DIR/build/release/duckdb}"
+if [[ "$DUCKDB_BIN" == "$PROJECT_DIR/build/release/duckdb" ]]; then
+    DUCKDB_BIN="$PROJECT_DIR/run-duckdb.sh"
+fi
 [[ -x "$DUCKDB_BIN" ]] || { echo "DuckDB binary not found: $DUCKDB_BIN" >&2; exit 2; }
-ROOT_INDEX_REGISTERED="$("$DUCKDB_BIN" -csv -noheader :memory: -c "SELECT count(*) > 0 FROM duckdb_functions() WHERE function_name = 'root_build_dataset_index';")"
+ROOT_INDEX_REGISTERED="$("$DUCKDB_BIN" -csv -noheader :memory: -c "SELECT count(*) > 0 FROM duckdb_functions() WHERE function_name = 'root_build_index';")"
 DUCKDB_ARGS=(-bail)
 if [[ "$ROOT_INDEX_REGISTERED" == "false" ]]; then
     ROOT_EXTENSION="$PROJECT_DIR/build/release/extension/root/root.duckdb_extension"
@@ -107,11 +110,11 @@ os.replace(tmp,target)
 PY
 }
 
-if [[ -f "$FINAL_DIR/_SUCCESS.json" ]]; then
-    if python3 - "$FINAL_DIR/_SUCCESS.json" "$PLAN" "$CHUNK_ID" <<'PY'
+if [[ -f "$FINAL_DIR/checkpoint.json" ]]; then
+    if python3 - "$FINAL_DIR/checkpoint.json" "$PLAN" "$CHUNK_ID" <<'PY'
 import json,sys
 s=json.load(open(sys.argv[1])); p=json.load(open(sys.argv[2]))
-ok=(s.get("state")=="succeeded" and s.get("chunk_id")==sys.argv[3]
+ok=(s.get("format")=="root4duckdb-chunk-checkpoint-v3" and s.get("state")=="succeeded" and s.get("chunk_id")==sys.argv[3]
     and s.get("plan_fingerprint")==p.get("fingerprint"))
 raise SystemExit(0 if ok else 1)
 PY
@@ -259,7 +262,7 @@ SET preserve_insertion_order=false;
 SET temp_directory='$TEMP_SQL';
 $TEMP_LIMIT_SQL
 COPY (
- SELECT * FROM root_build_dataset_index(
+ SELECT * FROM root_build_index(
   '$INPUT_SQL','$TREE_SQL','$PATHS_SQL','$OUTPUT_SQL',
   dictionary:='$DICT_SQL', dictionary_cleanup:='retain',
   index_threads:=$THREADS, max_in_flight_files:=$MAX_IN_FLIGHT,
@@ -288,31 +291,29 @@ if any(r.get("publish_mode")!="external-staging" or r.get("published","").lower(
  raise SystemExit("worker did not leave immutable external-catalog staging")
 expected={r["source_id"] for r in chunk["files"]}; actual={r["file_id"] for r in rows}
 if actual != expected: raise SystemExit(f"indexed source ids differ: missing={sorted(expected-actual)} extra={sorted(actual-expected)}")
-current=stage/"index"/"current.json"
-if not current.is_file(): raise SystemExit("current.json missing")
-snapshot=json.load(current.open())
-for key,wanted in (("chunk_id",chunk_id),("manifest_fingerprint",plan["manifest_fingerprint"]),
-                   ("dictionary_fingerprint",plan["dictionary_fingerprint"])):
- if snapshot.get(key)!=wanted: raise SystemExit(f"snapshot {key} mismatch")
+ids={r["snapshot_id"] for r in rows}; dirs={r["snapshot_dir"] for r in rows}
+if len(ids)!=1 or len(dirs)!=1: raise SystemExit("inconsistent worker checkpoint")
+snapshot_id=ids.pop(); directory=pathlib.Path(dirs.pop()).resolve()
+root=(stage/"index").resolve()
+if directory.parent!=root or directory.name!="checkpoint-"+snapshot_id: raise SystemExit("unexpected checkpoint location")
 checksums={}
-schema_fingerprint=""
-for key,value in snapshot["tables"].items():
- path=pathlib.Path(value)
- if not path.is_absolute(): path=stage/"index"/path
+tables={}
+for key,filename in (("files","root_files.parquet"),("schemas","root_schemas.parquet"),("access","root_access_levels.parquet"),("baskets","root_baskets.parquet")):
+ path=directory/filename
  if not path.is_file(): raise SystemExit(f"metadata part missing: {path}")
- h=hashlib.sha256(path.read_bytes()).hexdigest(); checksums[str(path.relative_to(stage/"index"))]=h
- if key == "schemas": schema_fingerprint=h
-if not schema_fingerprint: raise SystemExit("schema metadata fingerprint is missing")
-snapshot["schema_fingerprint"]=schema_fingerprint
-current_tmp=current.with_suffix(current.suffix+".tmp")
-current_tmp.write_text(json.dumps(snapshot,indent=2,sort_keys=True)+"\n"); os.replace(current_tmp,current)
-success={"format":"root4duckdb-chunk-success-v2","state":"succeeded","chunk_id":chunk_id,
+ relative=str(path.relative_to(root)); tables[key]=relative
+ h=hashlib.sha256()
+ with path.open("rb") as stream:
+  for block in iter(lambda: stream.read(1024*1024), b""): h.update(block)
+ checksums[relative]=h.hexdigest()
+schema_fingerprint=checksums[tables["schemas"]]
+success={"format":"root4duckdb-chunk-checkpoint-v3","state":"succeeded","index_version":plan["index_version"],"chunk_id":chunk_id,
  "plan_fingerprint":plan["fingerprint"],"manifest_fingerprint":plan["manifest_fingerprint"],
  "dictionary_fingerprint":plan["dictionary_fingerprint"],"schema_fingerprint":schema_fingerprint,
- "snapshot_id":snapshot["snapshot_id"],"source_ids":sorted(actual),"source_file_count":len(actual),
- "checksums":checksums,"completed_at_ns":time.time_ns()}
-tmp=stage/"index"/"_SUCCESS.json.tmp"; tmp.write_text(json.dumps(success,indent=2,sort_keys=True)+"\n")
-os.replace(tmp,stage/"index"/"_SUCCESS.json")
+ "snapshot_id":snapshot_id,"source_ids":sorted(actual),"source_file_count":len(actual),
+ "tables":tables,"checksums":checksums,"completed_at_ns":time.time_ns()}
+tmp=stage/"index"/"checkpoint.json.tmp"; tmp.write_text(json.dumps(success,indent=2,sort_keys=True)+"\n")
+os.replace(tmp,stage/"index"/"checkpoint.json")
 PY
 
 mkdir -p "$STAGE/index/_worker"

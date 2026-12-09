@@ -1,4 +1,8 @@
 #include "root4duckdb/serialized/root_serialized_reader.hpp"
+#include "root4duckdb/reader/root_branch_resolver.hpp"
+#include "root4duckdb/reader/root_streamer_members.hpp"
+#include "root4duckdb/reader/root_offset_types.hpp"
+#include "root4duckdb/reader/root_offset_value_reader.hpp"
 
 #include "root4duckdb/core/root_debug.hpp"
 #include "root4duckdb/core/root_headers.hpp"
@@ -40,88 +44,6 @@ const char* SerializedProjectionName(SerializedProjectionKind kind)
     return "unknown";
 }
 
-bool SerializedReadPlan::Supported() const noexcept
-{
-    return !std::holds_alternative<SerializedPlanRejected>(projection);
-}
-
-bool SerializedReadPlan::Is(SerializedProjectionKind kind) const noexcept
-{
-    switch (kind)
-    {
-    case SerializedProjectionKind::FIXED_MEMBER:
-        return std::holds_alternative<SerializedFixedProjection>(projection);
-    case SerializedProjectionKind::NESTED_PRIMITIVE_VECTOR:
-        return std::holds_alternative<SerializedNestedPrimitiveProjection>(projection);
-    case SerializedProjectionKind::SELECTED_SUBTREE:
-        return std::holds_alternative<SerializedSelectedSubtreeProjection>(projection);
-    case SerializedProjectionKind::LEAF_BRANCH:
-        return std::holds_alternative<SerializedLeafBranchProjection>(projection);
-    case SerializedProjectionKind::ROOT_SELECTED_SUBTREE:
-        return std::holds_alternative<SerializedRootSubtreeProjection>(projection);
-    case SerializedProjectionKind::COLLECTION_BRANCH:
-        return std::holds_alternative<SerializedCollectionBranchProjection>(projection);
-    case SerializedProjectionKind::NESTED_FIXED_MEMBER:
-        return std::holds_alternative<SerializedNestedFixedProjection>(projection);
-    }
-    return false;
-}
-
-SerializedProjectionKind SerializedReadPlan::Kind() const
-{
-    for (const auto kind : {SerializedProjectionKind::FIXED_MEMBER, SerializedProjectionKind::NESTED_PRIMITIVE_VECTOR,
-                            SerializedProjectionKind::SELECTED_SUBTREE, SerializedProjectionKind::LEAF_BRANCH,
-                            SerializedProjectionKind::ROOT_SELECTED_SUBTREE,
-                            SerializedProjectionKind::COLLECTION_BRANCH, SerializedProjectionKind::NESTED_FIXED_MEMBER})
-    {
-        if (Is(kind))
-        {
-            return kind;
-        }
-    }
-    throw std::logic_error("unsupported serialized plan has no projection kind");
-}
-
-const std::string& SerializedReadPlan::RejectionReason() const noexcept
-{
-    static const std::string empty;
-    const auto* rejected = std::get_if<SerializedPlanRejected>(&projection);
-    return rejected ? rejected->reason : empty;
-}
-
-void SerializedReadPlan::Select(SerializedProjectionKind kind)
-{
-    switch (kind)
-    {
-    case SerializedProjectionKind::FIXED_MEMBER:
-        projection.emplace<SerializedFixedProjection>();
-        return;
-    case SerializedProjectionKind::NESTED_PRIMITIVE_VECTOR:
-        projection.emplace<SerializedNestedPrimitiveProjection>();
-        return;
-    case SerializedProjectionKind::SELECTED_SUBTREE:
-        projection.emplace<SerializedSelectedSubtreeProjection>();
-        return;
-    case SerializedProjectionKind::LEAF_BRANCH:
-        projection.emplace<SerializedLeafBranchProjection>();
-        return;
-    case SerializedProjectionKind::ROOT_SELECTED_SUBTREE:
-        projection.emplace<SerializedRootSubtreeProjection>();
-        return;
-    case SerializedProjectionKind::COLLECTION_BRANCH:
-        projection.emplace<SerializedCollectionBranchProjection>();
-        return;
-    case SerializedProjectionKind::NESTED_FIXED_MEMBER:
-        projection.emplace<SerializedNestedFixedProjection>();
-        return;
-    }
-}
-
-void SerializedReadPlan::Reject(std::string reason)
-{
-    projection.emplace<SerializedPlanRejected>(SerializedPlanRejected{std::move(reason)});
-}
-
 bool ResolveSerializedVersionedMember(const SerializedReadPlan& plan, int32_t element_version,
                                       std::vector<int>& prefix_element_ids, std::string& failure_reason)
 {
@@ -135,20 +57,10 @@ bool ResolveSerializedVersionedMember(const SerializedReadPlan& plan, int32_t el
     }
     TStreamerElement* target = nullptr;
     int target_index = -1;
-    for (int i = 0; i < elements->GetEntries(); ++i)
+    if (!FindDirectStreamerMember(elements, plan.projected_member_name, target, target_index))
     {
-        auto* element = dynamic_cast<TStreamerElement*>(elements->At(i));
-        if (!element)
-        {
-            failure_reason = "serialized outer element version has invalid streamer metadata";
-            return false;
-        }
-        if (!element->IsBase() && plan.projected_member_name == element->GetName())
-        {
-            target = element;
-            target_index = i;
-            break;
-        }
+        failure_reason = "serialized outer element version has invalid streamer metadata";
+        return false;
     }
     if (!target)
     {
@@ -288,20 +200,10 @@ bool ConfigureSerializedDeepProjection(const ParsedPath& path, const std::vector
     auto* elements = streamer ? streamer->GetElements() : nullptr;
     TStreamerElement* selected_member = nullptr;
     int selected_member_index = -1;
-    for (int i = 0; elements && i < elements->GetEntries(); ++i)
+    if (!FindDirectStreamerMember(elements, path.fields[1], selected_member, selected_member_index))
     {
-        auto* element = dynamic_cast<TStreamerElement*>(elements->At(i));
-        if (!element)
-        {
-            failure_reason = "unexpected non-streamer element";
-            return false;
-        }
-        if (!element->IsBase() && path.fields[1] == element->GetName())
-        {
-            selected_member = element;
-            selected_member_index = i;
-            break;
-        }
+        failure_reason = "unexpected non-streamer element";
+        return false;
     }
     if (!selected_member || selected_member->IsaPointer())
     {
@@ -460,9 +362,9 @@ bool ConsumeSerializedSelectedMembers(TBufferFile& buffer, const SerializedReadP
 }
 
 bool CollectSerializedSelectedSubtree(const SerializedReadPlan& plan, void* outer_collection_scratch,
-                                      uint64_t max_values_per_entry, std::vector<RootPrimitiveValue>& values,
+                                      uint64_t max_values_per_entry, RootNumericBuffer& values,
                                       std::vector<int32_t>& flat_indices, std::string& failure_reason,
-                                      bool collect_indices)
+                                      bool collect_indices, const SelectionSpanSet* selection)
 {
     values.clear();
     flat_indices.clear();
@@ -473,8 +375,16 @@ bool CollectSerializedSelectedSubtree(const SerializedReadPlan& plan, void* oute
         const auto sentinel_limit = static_cast<int64_t>(
             std::min<uint64_t>(max_values_per_entry, static_cast<uint64_t>(std::numeric_limits<int64_t>::max() - 1)) +
             1);
+        uint64_t traversed_values = 0;
         OffsetValueReader::CollectTypedFlat(outer_collection_scratch, plan.projection_levels, plan.index_depth,
-                                            sentinel_limit, values, flat_indices);
+                                            sentinel_limit, values, flat_indices, selection, &traversed_values);
+        if (traversed_values > max_values_per_entry)
+        {
+            failure_reason = "serialized nested object value count exceeds configured safety limit";
+            values.clear();
+            flat_indices.clear();
+            return false;
+        }
         if (!collect_indices)
         {
             flat_indices.clear();

@@ -2,6 +2,8 @@
 #define ROOT4DUCKDB_CORE_ROOT_FILE_OPENER_HPP
 
 #include "root4duckdb/core/root_headers.hpp"
+#include "root4duckdb/core/root_file_open_result.hpp"
+#include "root4duckdb/core/root_file_unavailable_exception.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -14,31 +16,6 @@ class TTree;
 
 namespace duckdb::rootlake
 {
-
-/// Result and retry telemetry for a ROOT file open.
-struct RootFileOpenResult
-{
-    std::unique_ptr<TFile> file;
-    uint32_t attempts = 0;
-    uint64_t elapsed_us = 0;
-    std::string error;
-
-    explicit operator bool() const;
-};
-
-/// Signals that a remote or local ROOT file exhausted its open budget.
-class RootFileUnavailableException : public std::runtime_error
-{
-  public:
-    RootFileUnavailableException(std::string message, uint32_t attempts, uint64_t elapsed_us);
-
-    uint32_t Attempts() const noexcept;
-    uint64_t ElapsedUs() const noexcept;
-
-  private:
-    uint32_t attempts_;
-    uint64_t elapsed_us_;
-};
 
 /// Opens a file with a deliberately small transient retry budget.
 RootFileOpenResult OpenRootFile(const std::string& path, uint32_t max_attempts = 2);

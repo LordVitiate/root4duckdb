@@ -1,7 +1,23 @@
 #include "root4duckdb/index/root_index_pipeline_utils.hpp"
 
+#include "root4duckdb/core/root_file_metadata.hpp"
+#include "root4duckdb/core/root_lake_common.hpp"
+#include "root4duckdb/reader/root_semantic_types.hpp"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cctype>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+
+#include <nlohmann/json.hpp>
+
 namespace duckdb::rootlake
 {
+
+namespace fs = std::filesystem;
 
 std::string TimestampId()
 {
@@ -78,7 +94,7 @@ std::string FileContentFingerprint(const std::string& path)
     std::ifstream input(path, std::ios::binary);
     if (!input)
     {
-        return Hex64(FNV1a64(path));
+        throw IOException("Cannot open file for content fingerprint: " + path);
     }
     uint64_t hash = 14695981039346656037ULL;
     std::array<char, 1024 * 1024> buffer{};
@@ -91,6 +107,10 @@ std::string FileContentFingerprint(const std::string& path)
             hash = FNV1a64(buffer.data(), static_cast<size_t>(count), hash);
         }
     }
+    if (input.bad() || !input.eof())
+    {
+        throw IOException("Cannot read complete file for content fingerprint: " + path);
+    }
     return Hex64(hash);
 }
 
@@ -99,11 +119,32 @@ std::string ManifestFingerprint(const std::vector<std::string>& files)
     uint64_t hash = FNV1a64(std::to_string(ROOT_LAKE_INDEX_VERSION));
     for (const auto& file : files)
     {
-        const auto size = LocalFileSize(file);
-        const auto mtime = LocalMtimeNS(file);
+        const auto identity = ReadRootSourceIdentity(file);
+        const auto size = identity.size;
+        const auto mtime = identity.mtime_ns;
         hash = FNV1a64(file, hash);
         hash = FNV1a64(&size, sizeof(size), hash);
         hash = FNV1a64(&mtime, sizeof(mtime), hash);
+    }
+    return Hex64(hash);
+}
+
+std::string SourceInventoryFingerprint(const std::vector<std::string>& files)
+{
+    uint64_t hash = FNV1a64("root4duckdb-source-inventory-v1");
+    for (const auto& file : files)
+    {
+        const auto identity = ReadRootSourceIdentity(file);
+        const auto length = static_cast<uint64_t>(file.size());
+        hash = FNV1a64(&length, sizeof(length), hash);
+        hash = FNV1a64(file, hash);
+        const uint8_t available = identity.available ? 1 : 0;
+        hash = FNV1a64(&available, sizeof(available), hash);
+        hash = FNV1a64(&identity.size, sizeof(identity.size), hash);
+        hash = FNV1a64(&identity.mtime_ns, sizeof(identity.mtime_ns), hash);
+        hash = FNV1a64(&identity.device, sizeof(identity.device), hash);
+        hash = FNV1a64(&identity.inode, sizeof(identity.inode), hash);
+        hash = FNV1a64(&identity.ctime_ns, sizeof(identity.ctime_ns), hash);
     }
     return Hex64(hash);
 }

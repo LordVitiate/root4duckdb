@@ -1,4 +1,6 @@
 #include "root4duckdb/reader/root_offset_reader.hpp"
+#include "root4duckdb/reader/root_offset_types.hpp"
+#include "root4duckdb/reader/root_streamer_members.hpp"
 
 #include "root4duckdb/core/root_debug.hpp"
 #include "root4duckdb/core/root_headers.hpp"
@@ -13,66 +15,6 @@ namespace duckdb::rootlake
 {
 namespace
 {
-
-struct StreamerFieldMatch
-{
-    TStreamerElement* element = nullptr;
-    int64_t offset = 0;
-};
-
-std::optional<StreamerFieldMatch> FindStreamerField(TClass* klass, const std::string& field,
-                                                    std::vector<std::string>& visited)
-{
-    if (!klass)
-    {
-        return std::nullopt;
-    }
-    const std::string class_name = klass->GetName();
-    if (std::find(visited.begin(), visited.end(), class_name) != visited.end())
-    {
-        return std::nullopt;
-    }
-    visited.push_back(class_name);
-    RootDebug("PATH.FIND_FIELD", "class=" + class_name + " field=" + field);
-    auto* streamer = klass->GetStreamerInfo();
-    auto* elements = streamer ? streamer->GetElements() : nullptr;
-    for (int i = 0; elements && i < elements->GetEntries(); ++i)
-    {
-        auto* element = dynamic_cast<TStreamerElement*>(elements->At(i));
-        if (!element || element->IsBase() || field != element->GetName())
-        {
-            continue;
-        }
-        StreamerFieldMatch result;
-        result.element = element;
-        result.offset = streamer->GetElementOffset(i);
-        visited.pop_back();
-        return result;
-    }
-    for (int i = 0; elements && i < elements->GetEntries(); ++i)
-    {
-        auto* base = dynamic_cast<TStreamerElement*>(elements->At(i));
-        if (!base || !base->IsBase())
-        {
-            continue;
-        }
-        auto* base_class = base->GetClassPointer();
-        if (!base_class)
-        {
-            base_class = TClass::GetClass(base->GetTypeName());
-        }
-        auto nested = FindStreamerField(base_class, field, visited);
-        if (!nested)
-        {
-            continue;
-        }
-        nested->offset += streamer->GetElementOffset(i);
-        visited.pop_back();
-        return nested;
-    }
-    visited.pop_back();
-    return std::nullopt;
-}
 
 std::string ChildKind(const PathLevel& level)
 {
@@ -95,66 +37,9 @@ std::string ChildKind(const PathLevel& level)
     return "OBJECT";
 }
 
-void CollectImmediateMemberNames(TClass* klass, std::vector<std::string>& names, std::set<std::string>& seen_names,
-                                 std::set<std::string>& active_bases)
+RootPathChild MakeChild(const std::string& path, const std::vector<PathLevel>& levels)
 {
-    if (!klass)
-    {
-        return;
-    }
-    const std::string class_name = klass->GetName();
-    if (!active_bases.insert(class_name).second)
-    {
-        return;
-    }
-    // TObject bookkeeping is not physics data. Do not expose fUniqueID/fBits
-    // through automatic semantic discovery or SELECT *.
-    if (class_name == "TObject")
-    {
-        active_bases.erase(class_name);
-        return;
-    }
-    auto* streamer = klass->GetStreamerInfo();
-    auto* elements = streamer ? streamer->GetElements() : nullptr;
-    if (!elements)
-    {
-        active_bases.erase(class_name);
-        return;
-    }
-    // Match FindStreamerField(): a derived member shadows an inherited one.
-    for (int i = 0; i < elements->GetEntries(); ++i)
-    {
-        auto* element = dynamic_cast<TStreamerElement*>(elements->At(i));
-        if (!element || element->IsBase())
-        {
-            continue;
-        }
-        const std::string name = element->GetName();
-        if (seen_names.insert(name).second)
-        {
-            names.push_back(name);
-        }
-    }
-    for (int i = 0; i < elements->GetEntries(); ++i)
-    {
-        auto* base = dynamic_cast<TStreamerElement*>(elements->At(i));
-        if (!base || !base->IsBase())
-        {
-            continue;
-        }
-        auto* base_class = base->GetClassPointer();
-        if (!base_class)
-        {
-            base_class = TClass::GetClass(base->GetTypeName());
-        }
-        CollectImmediateMemberNames(base_class, names, seen_names, active_bases);
-    }
-    active_bases.erase(class_name);
-}
-
-SemanticPathChild MakeChild(const std::string& path, const std::vector<PathLevel>& levels)
-{
-    SemanticPathChild child;
+    RootPathChild child;
     child.path = path;
     const auto slash = path.find_last_of('/');
     child.name = slash == std::string::npos ? path : path.substr(slash + 1);
@@ -174,7 +59,7 @@ SemanticPathChild MakeChild(const std::string& path, const std::vector<PathLevel
     return child;
 }
 
-void AppendSyntheticChild(TClass* root_class, const std::string& path, std::vector<SemanticPathChild>& children)
+void AppendSyntheticChild(TClass* root_class, const std::string& path, std::vector<RootPathChild>& children)
 {
     const auto parsed = ParsePathPrefix(path);
     const auto levels = PathResolver::TryResolve(root_class, parsed.fields);
@@ -250,8 +135,7 @@ std::vector<PathLevel> ResolvePath(TClass* root_class, const std::vector<std::st
                 streamer_field = "second";
             }
         }
-        std::vector<std::string> visited;
-        auto match = FindStreamerField(current_class, streamer_field, visited);
+        auto match = FindStreamerMember(current_class, streamer_field);
         if (!match || !match->element)
         {
             throw InvalidInputException("Field '" + field + "' is absent in ROOT streamer path");
@@ -261,7 +145,7 @@ std::vector<PathLevel> ResolvePath(TClass* root_class, const std::vector<std::st
         level.name = field;
         level.type = element->GetTypeName();
         level.type = StreamerPrimitiveType(element->GetType(), level.type);
-        level.offset_in_parent = match->offset;
+        level.offset_in_parent = match->MemoryOffset();
         level.cumulative_offset = cumulative + level.offset_in_parent;
         level.is_primitive = IsPrimitiveType(level.type);
         level.is_string = IsStringType(level.type);
@@ -340,10 +224,43 @@ std::vector<PathLevel> ResolvePath(TClass* root_class, const std::vector<std::st
     {
         throw InvalidInputException("Resolved ROOT path is empty");
     }
+    for (auto& level : levels)
+    {
+        ResolvePathLevelAccess(level);
+    }
     return levels;
 }
 
 } // namespace
+
+void ResolvePathLevelAccess(PathLevel& level)
+{
+    const bool container = level.is_container && !level.is_fixed_array && !level.is_primitive;
+    const auto value_type = container ? ExtractInnerType(level.type) : level.type;
+    level.value_is_primitive = container ? IsPrimitiveType(value_type) : level.is_primitive;
+    level.value_is_string = container ? IsStringType(value_type) : level.is_string;
+    level.memory_kind = level.value_is_primitive ? ResolveMemoryPrimitive(value_type) : MemoryPrimitiveKind::UNKNOWN;
+    level.value_is_tstring = level.value_is_string && TrimType(value_type) == "TString";
+    level.contiguous_stride = 0;
+    if (!container || !ContiguousVectorPathEnabled() || !IsContiguousVectorType(level.type))
+    {
+        return;
+    }
+    const auto inner = TrimType(value_type);
+    if (inner.empty() || inner == "bool" || inner == "Bool_t" || IsPointerType(inner))
+    {
+        return;
+    }
+    level.contiguous_stride = PrimitiveTypeSize(inner);
+    if (!level.contiguous_stride && level.element_class)
+    {
+        const auto size = level.element_class->Size();
+        if (size > 0)
+        {
+            level.contiguous_stride = static_cast<uint32_t>(size);
+        }
+    }
+}
 
 std::vector<PathLevel> PathResolver::Resolve(TClass* root_class, const std::vector<std::string>& fields)
 {
@@ -417,7 +334,7 @@ idx_t IndexDepth(const std::vector<PathLevel>& levels)
 }
 
 bool DescribeSemanticPath(TClass* root_class, const ParsedPath& path, const std::string& raw_path,
-                          std::vector<SemanticPathChild>& children)
+                          std::vector<RootPathChild>& children)
 {
     children.clear();
     if (!root_class)
@@ -444,7 +361,7 @@ bool DescribeSemanticPath(TClass* root_class, const ParsedPath& path, const std:
         {
             if (terminal.is_primitive || terminal.is_string)
             {
-                SemanticPathChild child = MakeChild(canonical, target_levels);
+                RootPathChild child = MakeChild(canonical, target_levels);
                 child.path = canonical + "/value";
                 child.name = "value";
                 child.kind = terminal.is_string ? "STRING" : "PRIMITIVE";
@@ -481,10 +398,7 @@ bool DescribeSemanticPath(TClass* root_class, const ParsedPath& path, const std:
     {
         return false;
     }
-    std::vector<std::string> member_names;
-    std::set<std::string> seen_names;
-    std::set<std::string> active_bases;
-    CollectImmediateMemberNames(target_class, member_names, seen_names, active_bases);
+    const auto member_names = CollectStreamerMemberNames(target_class);
     for (const auto& name : member_names)
     {
         const auto child_path = canonical + "/" + name;
@@ -516,12 +430,7 @@ bool SelectSemanticPath(TClass* root_class, const ParsedPath& path, const std::s
             return false;
         }
         const auto& terminal = target_levels.back();
-        if ((terminal.is_primitive || terminal.is_string) && !terminal.is_fixed_array && !terminal.is_container)
-        {
-            throw InvalidInputException("read_root path_prefix must select an object or collection, not scalar leaf '" +
-                                        canonical + "'; select its parent object and project column '" + terminal.name +
-                                        "' instead");
-        }
+        RequireRelationTarget(terminal, canonical);
         // A fixed array is itself the selected collection. Keep the existing
         // internal address so flattened array indices preserve their contract.
         if (terminal.is_fixed_array && (terminal.is_primitive || terminal.is_string))
@@ -531,7 +440,7 @@ bool SelectSemanticPath(TClass* root_class, const ParsedPath& path, const std::s
             return true;
         }
     }
-    std::vector<SemanticPathChild> children;
+    std::vector<RootPathChild> children;
     if (!DescribeSemanticPath(root_class, path, canonical, children))
     {
         return false;

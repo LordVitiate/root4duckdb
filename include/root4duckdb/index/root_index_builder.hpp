@@ -1,8 +1,11 @@
 #ifndef ROOT4DUCKDB_INDEX_ROOT_INDEX_BUILDER_HPP
 #define ROOT4DUCKDB_INDEX_ROOT_INDEX_BUILDER_HPP
 
+#include "root4duckdb/index/root_index_build_options.hpp"
+#include "root4duckdb/index/root_index_build_status.hpp"
+#include "root4duckdb/index/root_index_file_plan.hpp"
 #include "root4duckdb/index/root_index_metadata.hpp"
-#include "root4duckdb/reader/root_path_reader.hpp"
+#include "duckdb/main/client_context.hpp"
 
 #include <cstdint>
 #include <set>
@@ -11,38 +14,6 @@
 
 namespace duckdb::rootlake
 {
-
-/// Immutable options shared by all file index workers.
-struct RootIndexBuildOptions
-{
-    std::string tree_name;
-    std::vector<std::string> logical_paths;
-    uint32_t bloom_bytes = 0;
-    double bloom_false_positive_rate = 0.01;
-    RootAccessOptions root_access;
-};
-
-/// File-level build outcome and counters.
-struct RootIndexBuildStatus
-{
-    std::string file_path;
-    std::string file_id;
-    std::string schema_id;
-    uint64_t entries = 0;
-    uint64_t flattened_values = 0;
-    uint64_t baskets = 0;
-    std::string status;
-    std::string message;
-};
-
-/// Inspected file bounds used by the coordinator.
-struct RootIndexFilePlan
-{
-    std::string path;
-    uint64_t entries = 0;
-    uint64_t event_base = 0;
-    std::string error;
-};
 
 /// Inspects one file before parallel index construction.
 RootIndexFilePlan InspectRootIndexFile(const RootIndexBuildOptions& options, const std::string& path);
@@ -55,8 +26,8 @@ class RootIndexFileBuilder
     RootIndexFileBuilder(const RootIndexBuildOptions& options_p, std::string dataset_id_p, std::string snapshot_id_p);
 
     /// Builds typed file, schema, access, and basket metadata.
-    RootIndexBuildStatus Build(const std::string& root_path, uint64_t event_base, RootFileIndexMetadata& metadata,
-                               std::set<std::string>& written_columns) const;
+    RootIndexBuildStatus Build(ClientContext& context, const RootIndexFilePlan& plan,
+                               RootFileIndexMetadata& metadata, std::set<std::string>& written_columns) const;
 
   private:
     const RootIndexBuildOptions& options;

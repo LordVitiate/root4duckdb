@@ -1,3 +1,4 @@
+#include "root4duckdb/serialized/root_primitive_decoder.hpp"
 #include "root4duckdb/serialized/root_serialized_codec.hpp"
 
 #include "root4duckdb/serialized/root_serialized_codec_utils.hpp"
@@ -31,7 +32,7 @@ bool ValidateLayout(const SerializedEntryLayout& layout, SerializedPrimitiveKind
 }
 
 template <class VALUE>
-void Fail(std::vector<VALUE>& values, std::vector<int32_t>& indices, std::string& reason, const char* message)
+void Fail(VALUE& values, std::vector<int32_t>& indices, std::string& reason, const char* message)
 {
     values.clear();
     indices.clear();
@@ -43,8 +44,9 @@ void Fail(std::vector<VALUE>& values, std::vector<int32_t>& indices, std::string
 template <class VALUE>
 bool DecodeNestedPrimitiveColumn(const uint8_t* bytes, size_t entry_size, size_t column_offset, uint64_t outer_count,
                                  const SerializedEntryLayout& layout, uint64_t max_values_per_entry,
-                                 std::vector<VALUE>& values, std::vector<int32_t>& flat_indices,
-                                 std::string& failure_reason, bool collect_indices)
+                                 VALUE& values, std::vector<int32_t>& flat_indices,
+                                 std::string& failure_reason, bool collect_indices,
+                                 const SelectionSpanSet* selection)
 {
     values.clear();
     flat_indices.clear();
@@ -104,6 +106,7 @@ bool DecodeNestedPrimitiveColumn(const uint8_t* bytes, size_t entry_size, size_t
         }
     }
     uint64_t total_values = 0;
+    const bool selective = selection && !selection->IsAll();
     for (uint64_t outer = 0; outer < outer_count; ++outer)
     {
         uint32_t encoded_count = 0;
@@ -146,27 +149,43 @@ bool DecodeNestedPrimitiveColumn(const uint8_t* bytes, size_t entry_size, size_t
             Fail(values, flat_indices, failure_reason, "serialized nested vector index size arithmetic overflow");
             return false;
         }
-        values.reserve(static_cast<size_t>(total_values + inner_count));
-        if (collect_indices)
+        const int32_t outer_index = static_cast<int32_t>(outer);
+        if (selective && !selection->MayContain(&outer_index, 1))
         {
-            flat_indices.reserve(flat_indices.size() + inner_count * 2);
+            total_values += inner_count;
+            continue;
         }
-        for (uint64_t inner = 0; inner < inner_count; ++inner)
+        const bool decoded = serialized_codec::PrimitiveDecoder::DecodeRange(kind, values,
+            [&](auto& output, auto decode)
+            {
+                if (!selective)
+                {
+                    serialized_codec::ReserveGeometric(output, static_cast<size_t>(total_values + inner_count));
+                    if (collect_indices)
+                    {
+                        serialized_codec::ReserveGeometric(flat_indices, flat_indices.size() + inner_count * 2);
+                    }
+                }
+                for (uint64_t inner = 0; inner < inner_count; ++inner)
+                {
+                    const int32_t coordinates[] = {outer_index, static_cast<int32_t>(inner)};
+                    if (selective && !selection->Accept(coordinates, 2))
+                    {
+                        continue;
+                    }
+                    output.push_back(decode(payload + inner * layout.value_bytes));
+                    if (collect_indices)
+                    {
+                        flat_indices.push_back(static_cast<int32_t>(outer));
+                        flat_indices.push_back(static_cast<int32_t>(inner));
+                    }
+                }
+                return true;
+            });
+        if (!decoded)
         {
-            VALUE value{};
-            const bool decoded = serialized_codec::DecodePrimitive(payload + inner * layout.value_bytes, kind, value);
-            if (!decoded)
-            {
-                Fail(values, flat_indices, failure_reason,
-                     "unsupported primitive decoder for nested serialized vector");
-                return false;
-            }
-            values.push_back(value);
-            if (collect_indices)
-            {
-                flat_indices.push_back(static_cast<int32_t>(outer));
-                flat_indices.push_back(static_cast<int32_t>(inner));
-            }
+            Fail(values, flat_indices, failure_reason, "unsupported primitive decoder for nested serialized vector");
+            return false;
         }
         total_values += inner_count;
     }
@@ -183,20 +202,20 @@ bool DecodeSerializedNestedPrimitiveVectorColumn(const uint8_t* bytes, size_t en
                                                  uint64_t outer_count, const SerializedEntryLayout& layout,
                                                  uint64_t max_values_per_entry, std::vector<double>& values,
                                                  std::vector<int32_t>& flat_indices, std::string& failure_reason,
-                                                 bool collect_indices)
+                                                 bool collect_indices, const SelectionSpanSet* selection)
 {
     return DecodeNestedPrimitiveColumn(bytes, entry_size, column_offset, outer_count, layout, max_values_per_entry,
-                                       values, flat_indices, failure_reason, collect_indices);
+                                       values, flat_indices, failure_reason, collect_indices, selection);
 }
 
 bool DecodeSerializedNestedPrimitiveVectorColumn(const uint8_t* bytes, size_t entry_size, size_t column_offset,
                                                  uint64_t outer_count, const SerializedEntryLayout& layout,
-                                                 uint64_t max_values_per_entry, std::vector<RootPrimitiveValue>& values,
+                                                 uint64_t max_values_per_entry, RootNumericBuffer& values,
                                                  std::vector<int32_t>& flat_indices, std::string& failure_reason,
-                                                 bool collect_indices)
+                                                 bool collect_indices, const SelectionSpanSet* selection)
 {
     return DecodeNestedPrimitiveColumn(bytes, entry_size, column_offset, outer_count, layout, max_values_per_entry,
-                                       values, flat_indices, failure_reason, collect_indices);
+                                       values, flat_indices, failure_reason, collect_indices, selection);
 }
 
 } // namespace duckdb::rootlake

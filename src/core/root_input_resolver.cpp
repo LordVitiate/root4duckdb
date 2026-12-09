@@ -17,158 +17,21 @@ namespace duckdb::rootlake
 {
 namespace fs = std::filesystem;
 
-namespace
-{
-
-std::string TrimInput(std::string value)
-{
-    const auto begin = value.find_first_not_of(" \t\r\n");
-    if (begin == std::string::npos)
-    {
-        return {};
-    }
-    const auto end = value.find_last_not_of(" \t\r\n");
-    return value.substr(begin, end - begin + 1);
-}
-
-std::vector<std::string> ParseSpecifications(const std::string& raw)
-{
-    const auto input = TrimInput(raw);
-    if (input.empty())
-    {
-        return {};
-    }
-    if (input.front() == '[' && input.back() == ']')
-    {
-        const auto json = nlohmann::json::parse(input);
-        if (!json.is_array())
-        {
-            throw InvalidInputException("ROOT inputs JSON must be an array");
-        }
-        std::vector<std::string> result;
-        result.reserve(json.size());
-        for (const auto& item : json)
-        {
-            if (!item.is_string())
-            {
-                throw InvalidInputException("ROOT inputs JSON entries must be strings");
-            }
-            auto value = TrimInput(item.get<std::string>());
-            if (!value.empty())
-            {
-                result.push_back(std::move(value));
-            }
-        }
-        return result;
-    }
-    std::vector<std::string> result;
-    std::stringstream stream(input);
-    std::string item;
-    while (std::getline(stream, item, ','))
-    {
-        item = TrimInput(std::move(item));
-        if (!item.empty())
-        {
-            result.push_back(std::move(item));
-        }
-    }
-    return result;
-}
-
-std::vector<std::string> ReadLocalList(const std::string& path)
-{
-    std::ifstream input(path);
-    if (!input)
-    {
-        throw IOException("Cannot open ROOT URI list: " + path);
-    }
-    std::vector<std::string> result;
-    std::string line;
-    while (std::getline(input, line))
-    {
-        line = TrimInput(std::move(line));
-        if (!line.empty() && line.front() != '#')
-        {
-            result.push_back(std::move(line));
-        }
-    }
-    return result;
-}
-
-bool IsImplicitList(const std::string& path)
-{
-    if (RootInputResolver::IsRemoteUri(path))
-    {
-        return false;
-    }
-    const auto extension = fs::path(path).extension().string();
-    if (extension != ".txt" && extension != ".list" && extension != ".manifest" && extension != ".uris")
-    {
-        return false;
-    }
-    std::error_code error;
-    return fs::is_regular_file(fs::path(path), error) && !error;
-}
-
-std::string RemoteGlobFailure(const std::string& pattern, const std::string& detail)
-{
-    std::string message = "Cannot expand remote ROOT glob '" + pattern + "'";
-    if (!detail.empty())
-    {
-        message += ": " + detail;
-    }
-    message += ". Exact remote URIs are opened by ROOT; wildcard expansion requires a DuckDB filesystem "
-               "backend that can list that URI scheme. Use an explicit JSON/comma list or a local @list of URIs "
-               "when listing is unavailable.";
-    return message;
-}
-
-} // namespace
-
 RootInputResolver::RootInputResolver(ClientContext& context) : context_(context)
 {
 }
 
-bool RootInputResolver::IsRootFileName(const std::string& path)
-{
-    const auto slash = path.find_last_of("/\\");
-    const auto name = path.substr(slash == std::string::npos ? 0 : slash + 1);
-    const auto root = name.rfind(".root");
-    if (root == std::string::npos)
-    {
-        return false;
-    }
-    const auto suffix = name.substr(root + 5);
-    if (suffix.empty())
-    {
-        return true;
-    }
-    if (suffix.front() != '.' || suffix.size() == 1)
-    {
-        return false;
-    }
-    return std::all_of(suffix.begin() + 1, suffix.end(),
-                       [](unsigned char value)
-                       {
-                           return std::isdigit(value);
-                       });
-}
 
-bool RootInputResolver::HasGlob(const std::string& path)
+namespace
 {
-    return path.find_first_of("*?[") != std::string::npos;
-}
 
-bool RootInputResolver::IsRemoteUri(const std::string& path)
-{
-    const auto scheme = path.find("://");
-    return scheme != std::string::npos && scheme > 0;
-}
+std::string TrimInput(std::string value);
+std::vector<std::string> ParseSpecifications(const std::string& raw);
+std::vector<std::string> ReadLocalList(const std::string& path);
+bool IsImplicitList(const std::string& path);
+std::string RemoteGlobFailure(const std::string& pattern, const std::string& detail);
 
-bool RootInputResolver::IsS3Uri(const std::string& path)
-{
-    return path.rfind("s3://", 0) == 0 || path.rfind("davix://", 0) == 0;
-}
+} // namespace
 
 std::vector<std::string> RootInputResolver::Resolve(const std::string& raw) const
 {
@@ -283,6 +146,47 @@ std::vector<std::string> RootInputResolver::Resolve(const std::string& raw) cons
     return files;
 }
 
+bool RootInputResolver::IsRootFileName(const std::string& path)
+{
+    const auto slash = path.find_last_of("/\\");
+    const auto name = path.substr(slash == std::string::npos ? 0 : slash + 1);
+    const auto root = name.rfind(".root");
+    if (root == std::string::npos)
+    {
+        return false;
+    }
+    const auto suffix = name.substr(root + 5);
+    if (suffix.empty())
+    {
+        return true;
+    }
+    if (suffix.front() != '.' || suffix.size() == 1)
+    {
+        return false;
+    }
+    return std::all_of(suffix.begin() + 1, suffix.end(),
+                       [](unsigned char value)
+                       {
+                           return std::isdigit(value);
+                       });
+}
+
+bool RootInputResolver::HasGlob(const std::string& path)
+{
+    return path.find_first_of("*?[") != std::string::npos;
+}
+
+bool RootInputResolver::IsRemoteUri(const std::string& path)
+{
+    const auto scheme = path.find("://");
+    return scheme != std::string::npos && scheme > 0;
+}
+
+bool RootInputResolver::IsS3Uri(const std::string& path)
+{
+    return path.rfind("s3://", 0) == 0 || path.rfind("davix://", 0) == 0;
+}
+
 std::vector<std::string> ResolveRootInputs(ClientContext& context, const std::string& input)
 {
     return RootInputResolver(context).Resolve(input);
@@ -297,5 +201,113 @@ bool HasRootGlob(const std::string& path)
 {
     return RootInputResolver::HasGlob(path);
 }
+
+namespace
+{
+
+std::string TrimInput(std::string value)
+{
+    const auto begin = value.find_first_not_of(" \t\r\n");
+    if (begin == std::string::npos)
+    {
+        return {};
+    }
+    const auto end = value.find_last_not_of(" \t\r\n");
+    return value.substr(begin, end - begin + 1);
+}
+
+std::vector<std::string> ParseSpecifications(const std::string& raw)
+{
+    const auto input = TrimInput(raw);
+    if (input.empty())
+    {
+        return {};
+    }
+    if (input.front() == '[' && input.back() == ']')
+    {
+        const auto json = nlohmann::json::parse(input);
+        if (!json.is_array())
+        {
+            throw InvalidInputException("ROOT inputs JSON must be an array");
+        }
+        std::vector<std::string> result;
+        result.reserve(json.size());
+        for (const auto& item : json)
+        {
+            if (!item.is_string())
+            {
+                throw InvalidInputException("ROOT inputs JSON entries must be strings");
+            }
+            auto value = TrimInput(item.get<std::string>());
+            if (!value.empty())
+            {
+                result.push_back(std::move(value));
+            }
+        }
+        return result;
+    }
+    std::vector<std::string> result;
+    std::stringstream stream(input);
+    std::string item;
+    while (std::getline(stream, item, ','))
+    {
+        item = TrimInput(std::move(item));
+        if (!item.empty())
+        {
+            result.push_back(std::move(item));
+        }
+    }
+    return result;
+}
+
+std::vector<std::string> ReadLocalList(const std::string& path)
+{
+    std::ifstream input(path);
+    if (!input)
+    {
+        throw IOException("Cannot open ROOT URI list: " + path);
+    }
+    std::vector<std::string> result;
+    std::string line;
+    while (std::getline(input, line))
+    {
+        line = TrimInput(std::move(line));
+        if (!line.empty() && line.front() != '#')
+        {
+            result.push_back(std::move(line));
+        }
+    }
+    return result;
+}
+
+bool IsImplicitList(const std::string& path)
+{
+    if (RootInputResolver::IsRemoteUri(path))
+    {
+        return false;
+    }
+    const auto extension = fs::path(path).extension().string();
+    if (extension != ".txt" && extension != ".list" && extension != ".manifest" && extension != ".uris")
+    {
+        return false;
+    }
+    std::error_code error;
+    return fs::is_regular_file(fs::path(path), error) && !error;
+}
+
+std::string RemoteGlobFailure(const std::string& pattern, const std::string& detail)
+{
+    std::string message = "Cannot expand remote ROOT glob '" + pattern + "'";
+    if (!detail.empty())
+    {
+        message += ": " + detail;
+    }
+    message += ". Exact remote URIs are opened by ROOT; wildcard expansion requires a DuckDB filesystem "
+               "backend that can list that URI scheme. Use an explicit JSON/comma list or a local @list of URIs "
+               "when listing is unavailable.";
+    return message;
+}
+
+} // namespace
 
 } // namespace duckdb::rootlake

@@ -17,7 +17,7 @@ def quote_condor(value: str) -> str:
 
 
 def success_valid(chunks_dir: Path, chunk_id: str, plan: dict[str, object]) -> bool:
-    path = chunks_dir / chunk_id / "_SUCCESS.json"
+    path = chunks_dir / chunk_id / "checkpoint.json"
     if not path.is_file():
         return False
     try:

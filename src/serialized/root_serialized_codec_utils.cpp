@@ -1,3 +1,4 @@
+#include "root4duckdb/serialized/root_primitive_decoder.hpp"
 #include "root4duckdb/serialized/root_serialized_codec_utils.hpp"
 
 #include <cstring>
@@ -45,7 +46,7 @@ bool CheckedByteCursor::Skip(size_t requested) noexcept
 bool CheckedByteCursor::ReadU8(uint8_t& value) noexcept
 {
     const uint8_t* bytes = nullptr;
-    if (!Take(1, bytes))
+    if (!Take(1, bytes) || !bytes)
     {
         return false;
     }
@@ -56,7 +57,7 @@ bool CheckedByteCursor::ReadU8(uint8_t& value) noexcept
 bool CheckedByteCursor::ReadBE16(uint16_t& value) noexcept
 {
     const uint8_t* bytes = nullptr;
-    if (!Take(2, bytes))
+    if (!Take(2, bytes) || !bytes)
     {
         return false;
     }
@@ -67,7 +68,7 @@ bool CheckedByteCursor::ReadBE16(uint16_t& value) noexcept
 bool CheckedByteCursor::ReadBE32(uint32_t& value) noexcept
 {
     const uint8_t* bytes = nullptr;
-    if (!Take(4, bytes))
+    if (!Take(4, bytes) || !bytes)
     {
         return false;
     }
@@ -78,7 +79,7 @@ bool CheckedByteCursor::ReadBE32(uint32_t& value) noexcept
 bool CheckedByteCursor::ReadBE64(uint64_t& value) noexcept
 {
     const uint8_t* bytes = nullptr;
-    if (!Take(8, bytes))
+    if (!Take(8, bytes) || !bytes)
     {
         return false;
     }
@@ -88,107 +89,32 @@ bool CheckedByteCursor::ReadBE64(uint64_t& value) noexcept
 
 uint16_t ReadBE16(const uint8_t* pointer)
 {
-    return static_cast<uint16_t>((static_cast<uint16_t>(pointer[0]) << 8U) | static_cast<uint16_t>(pointer[1]));
+    return ReadBigEndian<uint16_t>(pointer);
 }
 
 uint32_t ReadBE32(const uint8_t* pointer)
 {
-    return (static_cast<uint32_t>(pointer[0]) << 24U) | (static_cast<uint32_t>(pointer[1]) << 16U) |
-           (static_cast<uint32_t>(pointer[2]) << 8U) | static_cast<uint32_t>(pointer[3]);
+    return ReadBigEndian<uint32_t>(pointer);
 }
 
 uint64_t ReadBE64(const uint8_t* pointer)
 {
-    return (static_cast<uint64_t>(ReadBE32(pointer)) << 32U) | static_cast<uint64_t>(ReadBE32(pointer + 4));
+    return ReadBigEndian<uint64_t>(pointer);
 }
 
 uint32_t PrimitiveWidth(SerializedPrimitiveKind kind)
 {
-    switch (kind)
-    {
-    case SerializedPrimitiveKind::BOOL:
-    case SerializedPrimitiveKind::INT8:
-    case SerializedPrimitiveKind::UINT8:
-        return 1;
-    case SerializedPrimitiveKind::INT16:
-    case SerializedPrimitiveKind::UINT16:
-        return 2;
-    case SerializedPrimitiveKind::INT32:
-    case SerializedPrimitiveKind::UINT32:
-    case SerializedPrimitiveKind::FLOAT32:
-        return 4;
-    case SerializedPrimitiveKind::INT64:
-    case SerializedPrimitiveKind::UINT64:
-    case SerializedPrimitiveKind::FLOAT64:
-        return 8;
-    case SerializedPrimitiveKind::UNKNOWN:
-        return 0;
-    }
-    return 0;
+    return PrimitiveDecoder::Width(kind);
 }
 
 bool DecodePrimitive(const uint8_t* pointer, SerializedPrimitiveKind kind, double& value)
 {
-    RootPrimitiveValue exact;
-    if (!DecodePrimitiveExact(pointer, kind, exact))
-    {
-        return false;
-    }
-    value = exact.AsDouble();
-    return true;
+    return PrimitiveDecoder::DecodeOne(pointer, kind, value);
 }
 
 bool DecodePrimitiveExact(const uint8_t* pointer, SerializedPrimitiveKind kind, RootPrimitiveValue& value)
 {
-    switch (kind)
-    {
-    case SerializedPrimitiveKind::BOOL:
-        value = RootPrimitiveValue::Unsigned(pointer[0] ? 1U : 0U);
-        return true;
-    case SerializedPrimitiveKind::INT8:
-        value = RootPrimitiveValue::Signed(static_cast<int8_t>(pointer[0]));
-        return true;
-    case SerializedPrimitiveKind::UINT8:
-        value = RootPrimitiveValue::Unsigned(pointer[0]);
-        return true;
-    case SerializedPrimitiveKind::INT16:
-        value = RootPrimitiveValue::Signed(static_cast<int16_t>(ReadBE16(pointer)));
-        return true;
-    case SerializedPrimitiveKind::UINT16:
-        value = RootPrimitiveValue::Unsigned(ReadBE16(pointer));
-        return true;
-    case SerializedPrimitiveKind::INT32:
-        value = RootPrimitiveValue::Signed(static_cast<int32_t>(ReadBE32(pointer)));
-        return true;
-    case SerializedPrimitiveKind::UINT32:
-        value = RootPrimitiveValue::Unsigned(ReadBE32(pointer));
-        return true;
-    case SerializedPrimitiveKind::INT64:
-        value = RootPrimitiveValue::Signed(static_cast<int64_t>(ReadBE64(pointer)));
-        return true;
-    case SerializedPrimitiveKind::UINT64:
-        value = RootPrimitiveValue::Unsigned(ReadBE64(pointer));
-        return true;
-    case SerializedPrimitiveKind::FLOAT32:
-    {
-        const auto bits = ReadBE32(pointer);
-        float decoded = 0.0F;
-        std::memcpy(&decoded, &bits, sizeof(decoded));
-        value = RootPrimitiveValue::Floating(static_cast<double>(decoded));
-        return true;
-    }
-    case SerializedPrimitiveKind::FLOAT64:
-    {
-        const auto bits = ReadBE64(pointer);
-        double decoded = 0.0;
-        std::memcpy(&decoded, &bits, sizeof(decoded));
-        value = RootPrimitiveValue::Floating(decoded);
-        return true;
-    }
-    case SerializedPrimitiveKind::UNKNOWN:
-        return false;
-    }
-    return false;
+    return PrimitiveDecoder::DecodeOne(pointer, kind, value);
 }
 
 bool DecodePrimitive(const uint8_t* pointer, SerializedPrimitiveKind kind, RootPrimitiveValue& value)

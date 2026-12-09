@@ -1,9 +1,12 @@
 #include "root4duckdb/core/root_headers.hpp"
 #include "root4duckdb/core/root_debug.hpp"
+#include "root4duckdb/core/root_missing_dictionary_scope.hpp"
 
 #include "root4duckdb/core/root_runtime_settings.hpp"
+#include "root4duckdb/core/root_registration.hpp"
 #include "root4duckdb/direct/root_describe.hpp"
 #include "root4duckdb/iceberg/root_iceberg_catalog.hpp"
+#include "root4duckdb/join/root_join.hpp"
 #define DUCKDB_EXTENSION_MAIN
 
 #include "root4duckdb/core/root_extension.hpp"
@@ -15,13 +18,6 @@
 namespace duckdb
 {
 
-void RegisterRootScan(ExtensionLoader& loader);
-
-namespace rootlake
-{
-void RegisterRootLakeIndex(ExtensionLoader& loader);
-void RegisterRootLakeScan(ExtensionLoader& loader);
-} // namespace rootlake
 
 namespace
 {
@@ -37,6 +33,7 @@ void InitializeRootRuntime()
     // ROOT owns its runtime initialization. Do not reset process-wide signal
     // handlers from a DuckDB extension: other host threads may rely on them.
     ROOT::EnableThreadSafety();
+    rootlake::InitializeRootDictionaryDiagnostics();
 }
 
 } // namespace
@@ -49,17 +46,19 @@ void LoadRootInternal(ExtensionLoader& loader)
     RootDebug("LOAD.ENTER", "before ROOT::EnableThreadSafety");
     static std::once_flag root_runtime_once;
     std::call_once(root_runtime_once, InitializeRootRuntime);
-    RootDebug("LOAD.RUNTIME_READY", "before RegisterRootScan");
-    RegisterRootScan(loader);
+    RootDebug("LOAD.RUNTIME_READY", "before RegisterReadRoot");
+    RegisterReadRoot(loader);
     RootDebug("LOAD.SCAN_READY", "before RegisterRootDescribe");
     RegisterRootDescribe(loader);
     RootDebug("LOAD.DESCRIBE_READY", "before runtime settings");
     // Versioned Parquet/Iceberg-backed deep index API.
     rootlake::RegisterRootRuntimeSettings(loader);
     RootDebug("LOAD.SETTINGS_READY", "before index registration");
-    rootlake::RegisterRootLakeIndex(loader);
+    rootlake::RegisterRootBuildIndex(loader);
     RootDebug("LOAD.INDEX_READY", "before dataset scan registration");
-    rootlake::RegisterRootLakeScan(loader);
+    rootlake::RegisterReadRootDataset(loader);
+    rootlake::RegisterRootDatasetStats(loader);
+    rootlake::RegisterRootJoinOptimizer(loader);
     RootDebug("LOAD.DATASET_READY", "before Iceberg registration");
     rootlake::RegisterRootIcebergCatalog(loader);
     RootDebug("LOAD.COMPLETE", "all functions registered");
@@ -114,7 +113,7 @@ extern "C"
             // Match DuckDB C API DatabaseWrapper layout for the pinned ABI.
             duckdb::RootDebug("PAYLOAD.DB_HANDLE", "before DuckDB wrapper inspection");
             auto* wrapper = reinterpret_cast<duckdb::DatabaseWrapper*>(database_handle);
-            if (!wrapper || !wrapper->database || !wrapper->database->instance)
+            if (!wrapper->database || !wrapper->database->instance)
             {
                 access->set_error(info, "ROOT4DuckDB payload received an invalid host DuckDB database");
                 return false;

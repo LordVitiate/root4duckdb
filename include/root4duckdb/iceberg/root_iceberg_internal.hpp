@@ -18,6 +18,8 @@
 namespace duckdb::rootlake::iceberg_internal
 {
 
+void RegisterRootIcebergMetadataScan(ExtensionLoader& loader);
+
 using SqlCatalog = iceberg::sql::SqlCatalog;
 
 /// Unwraps an Iceberg result as a DuckDB I/O failure.

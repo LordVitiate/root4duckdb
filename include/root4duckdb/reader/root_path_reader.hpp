@@ -1,7 +1,12 @@
 #ifndef ROOT4DUCKDB_READER_ROOT_PATH_READER_HPP
 #define ROOT4DUCKDB_READER_ROOT_PATH_READER_HPP
 
-#include "root4duckdb/reader/root_semantic_reader.hpp"
+#include "root4duckdb/reader/root_numeric_buffer.hpp"
+#include "root4duckdb/reader/root_entry_reader.hpp"
+#include "root4duckdb/reader/root_branch_resolver.hpp"
+#include "root4duckdb/reader/root_access_options.hpp"
+#include "root4duckdb/reader/root_path_read_result.hpp"
+#include "root4duckdb/reader/root_path_reader_start_result.hpp"
 #include "root4duckdb/serialized/root_serialized_reader.hpp"
 
 #include <cstddef>
@@ -14,57 +19,8 @@
 namespace duckdb::rootlake
 {
 
-/// Shared access limits and cleanup policy for scans and index builds.
-struct RootAccessOptions
-{
-    RootReaderMode reader_mode = RootReaderMode::AUTO;
-    uint32_t validation_entries = 0;
-    uint64_t max_entry_bytes = 64ULL * 1024ULL * 1024ULL;
-    uint64_t max_values_per_entry = 10ULL * 1024ULL * 1024ULL;
-    uint64_t tree_cache_bytes = 64ULL * 1024ULL * 1024ULL;
-    bool enable_all_branches_on_fallback = false;
-    RootDictionaryCleanupMode dictionary_cleanup_mode = RootDictionaryCleanupMode::FULL;
-    std::string operation = "read";
-
-    void Validate() const;
-};
-
-using RootPathReaderOptions = RootAccessOptions;
-
-enum class RootPathStartRoute : uint8_t
-{
-    OBJECT_ONLY = 0,
-    SERIALIZED = 1,
-    OBJECT_FALLBACK = 2
-};
-
-/// Mutually exclusive result of starting the serialized reader.
-struct RootPathReaderStartResult
-{
-    RootPathStartRoute route = RootPathStartRoute::OBJECT_ONLY;
-
-    [[nodiscard]] bool SerializedActive() const noexcept;
-    [[nodiscard]] bool FallbackActivated() const noexcept;
-};
-
-enum class RootPathReadRoute : uint8_t
-{
-    NOT_ATTEMPTED = 0,
-    SERIALIZED = 1,
-    OBJECT_FALLBACK = 2
-};
-
-/// Mutually exclusive routing result of one serialized read attempt.
-struct RootPathReadResult
-{
-    RootPathReadRoute route = RootPathReadRoute::NOT_ATTEMPTED;
-    // A validation mismatch may decode successfully and still select fallback.
-    bool attempt_decoded = false;
-
-    [[nodiscard]] bool Decoded() const noexcept;
-    [[nodiscard]] bool Serialized() const noexcept;
-    [[nodiscard]] bool FallbackActivated() const noexcept;
-};
+struct ReadResult;
+struct RootAtomicTimingStage;
 
 /// Origin of a numeric page returned by the common path reader.
 enum class RootNumericPageSource : uint8_t
@@ -81,6 +37,12 @@ enum class RootNumericEntryRoute : uint8_t
     SERIALIZED_VALUES = 1,
     SERIALIZED_PAGE = 2,
     OBJECT_PAGE = 3
+};
+
+struct RootNumericReadOptions
+{
+    bool include_indices = true;
+    const SelectionSpanSet* selection = nullptr;
 };
 
 struct RootNumericEntryStartResult
@@ -105,29 +67,32 @@ class RootPathReader
 
     /// @name Serialized-first pipeline
     /// @{
-    void Resolve(TTree* tree_p, TBranch* object_branch, TClass* root_class, ParsedPath path_p,
-                 std::vector<PathLevel> levels_p);
+    void Resolve(const ResolvedRootPath& resolved);
     /// Adopt an already validated semantic path for compatibility traversal.
     /// Direct scans can reuse this reader without re-planning serialized access.
     void BindObjectPath(std::vector<PathLevel> levels_p);
     RootPathReaderStartResult StartSerialized(RootPathReaderOptions options_p, std::string rejection_reason = {});
     void SetSerializedBasketCache(std::shared_ptr<SerializedBasketCache> cache);
+    void SetPhysicalSectionMap(const std::string& section_map);
     // Reuse the physical basket cache across paths within one ROOT worker/file.
-    void AttachSharedBasketCache(std::unordered_map<TBranch*, std::shared_ptr<SerializedBasketCache>>& caches);
+    void AttachSharedBasketCache(std::unordered_map<TBranch*, std::shared_ptr<SerializedBasketCache>>& caches,
+                                 RootAtomicTimingStage* load_timing = nullptr);
     /// Page-oriented compatibility traversal owned by the resolved path.
     void BeginObjectEntry(void* object, int64_t entry_id);
     bool ReadObjectPage(idx_t maximum_rows, ReadResult& result);
     [[nodiscard]] bool HasObjectPage() const noexcept;
     void EndObjectEntry() noexcept;
-    RootPathReadResult TryReadSerialized(uint64_t entry, RootEntryReader& object_entry,
-                                         std::vector<RootPrimitiveValue>& values, std::vector<int32_t>& flat_indices,
-                                         bool collect_indices = true);
+    RootPathReadResult TryReadSerialized(uint64_t entry, RootEntryReader* object_entry,
+                                         RootNumericBuffer& values, std::vector<int32_t>& flat_indices,
+                                         bool collect_indices = true, const SelectionSpanSet* selection = nullptr);
     /// Choose serialized pages, serialized values, or object pages once per entry.
-    RootNumericEntryStartResult BeginNumericEntry(uint64_t entry, RootEntryReader& object_entry, int64_t entry_id,
-                                                  std::vector<RootPrimitiveValue>& values,
-                                                  std::vector<int32_t>& flat_indices);
-    RootNumericPageSource ReadNumericPage(idx_t rows, std::vector<RootPrimitiveValue>& values,
-                                          std::vector<int32_t>& flat_indices);
+    RootNumericEntryStartResult BeginNumericEntry(uint64_t entry, RootEntryReader* object_entry, int64_t entry_id,
+                                                  RootNumericBuffer& values,
+                                                  std::vector<int32_t>& flat_indices,
+                                                  RootNumericReadOptions read_options = {});
+    RootNumericPageSource ReadNumericPage(idx_t rows, RootNumericBuffer& values,
+                                          std::vector<int32_t>& flat_indices,
+                                          RootNumericReadOptions read_options = {});
     [[nodiscard]] bool HasNumericPage() const noexcept;
     void EndNumericPage() noexcept;
     void Reset();
@@ -148,12 +113,12 @@ class RootPathReader
     /// @}
 
   private:
-    void CollectTypedFlat(void* object, std::vector<RootPrimitiveValue>& values,
-                          std::vector<int32_t>& flat_indices) const;
+    void CollectTypedFlat(void* object, RootNumericBuffer& values,
+                          std::vector<int32_t>& flat_indices, const SelectionSpanSet* selection = nullptr) const;
     struct ObjectCursorState;
     bool BindIsolatedValidationReader(std::string& failure_reason);
     bool ActivateFallback(const std::string& reason);
-    RootPathReadResult BeginSerializedPage(uint64_t entry);
+    RootPathReadResult BeginSerializedPage(uint64_t entry, const SelectionSpanSet* selection);
 
     TTree* tree = nullptr;
     ParsedPath path;
@@ -170,6 +135,7 @@ class RootPathReader
     std::unique_ptr<ObjectCursorState> object_cursor_state;
     RootObjectReader validation_reader;
     bool serialized_active = false;
+    bool object_fallback_available = false;
     bool fallback_recorded = false;
     uint32_t validation_remaining = 0;
 };

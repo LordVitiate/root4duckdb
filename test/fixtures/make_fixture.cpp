@@ -1,7 +1,13 @@
 #include "TestEvent.hpp"
 
+#include <cstdio>
+
 #include "TFile.h"
+#include "TDirectory.h"
 #include "TTree.h"
+#include "TClonesArray.h"
+#include "TNamed.h"
+#include "TObjString.h"
 
 #include <array>
 #include <filesystem>
@@ -13,7 +19,7 @@
 namespace fs = std::filesystem;
 
 static void WriteFixture(const fs::path& path, Int_t run_base, const std::vector<std::vector<double>>& events,
-                         Int_t split_level = 99)
+                         Int_t split_level = 99, const char* tree_name = "Events")
 {
     TFile file(path.string().c_str(), "RECREATE");
     if (file.IsZombie())
@@ -21,7 +27,18 @@ static void WriteFixture(const fs::path& path, Int_t run_base, const std::vector
         throw std::runtime_error("Cannot create fixture ROOT file: " + path.string());
     }
 
-    TTree tree("Events", "ROOT4DuckDB integration fixture");
+    if (std::string(tree_name) == "TestEvent" || std::string(tree_name) == "Ambiguous")
+    {
+        TTree other("Other", "Earlier tree containing the same C++ class");
+        TestEvent other_event;
+        auto* other_pointer = &other_event;
+        other.Branch("TestEvent", "TestEvent", &other_pointer, 32000, 99);
+        other_event.run = 999;
+        other_event.vecHit.emplace_back(99.0);
+        other.Fill();
+        other.Write();
+    }
+    TTree tree(tree_name, "ROOT4DuckDB integration fixture");
     auto* event = new TestEvent();
     auto* branch = tree.Branch("TestEvent", "TestEvent", &event, 32000, split_level);
     if (!branch)
@@ -140,6 +157,183 @@ static void WriteFixture(const fs::path& path, Int_t run_base, const std::vector
     delete event;
 }
 
+static void WriteCompressionSectionFixture(const fs::path& path)
+{
+    TFile file(path.string().c_str(), "RECREATE");
+    if (file.IsZombie())
+    {
+        throw std::runtime_error("Cannot create compression-section fixture");
+    }
+    TTree tree("Events", "Multi-section serialized basket fixture");
+    auto* event = new TestEvent();
+    auto* branch = tree.Branch("TestEvent", "TestEvent", &event, 64 * 1024 * 1024, 0);
+    if (!branch)
+    {
+        delete event;
+        throw std::runtime_error("Cannot create compression-section branch");
+    }
+    branch->SetBasketSize(64 * 1024 * 1024);
+
+    event->run = 900;
+    event->header.resize(4300000);
+    for (size_t i = 0; i < event->header.size(); ++i)
+    {
+        event->header[i] = static_cast<UInt_t>(i);
+    }
+    tree.Fill();
+
+    event->run = 901;
+    event->header = {7U, 8U, 9U};
+    tree.Fill();
+
+    tree.Write();
+    file.Close();
+    delete event;
+}
+
+static void WritePhysicalSplitFixture(const fs::path& path)
+{
+    TFile file(path.string().c_str(), "RECREATE");
+    if (file.IsZombie())
+    {
+        throw std::runtime_error("Cannot create physical split fixture");
+    }
+    TTree tree("spdsim", "Physical split object and fixed array");
+    auto* event = new TestEvent();
+    auto* tracks = new TestEvent();
+    tree.Branch("MCEvent.", "TestEvent", &event, 32000, 99);
+    tree.Branch("MCTracks", "TestEvent", &tracks, 32000, 99);
+    event->run = 42;
+    tracks->run = 7;
+    tracks->vertex[0] = 1;
+    tracks->vertex[1] = 2;
+    tracks->vertex[2] = 3;
+    tree.Fill();
+    tree.Write();
+    file.Close();
+    delete event;
+    delete tracks;
+}
+
+static void WritePrefetchFixture(const fs::path& path)
+{
+    TFile file(path.string().c_str(), "RECREATE");
+    if (file.IsZombie())
+    {
+        throw std::runtime_error("Cannot create sparse prefetch fixture");
+    }
+    TTree tree("Prefetch", "Six distinct baskets");
+    Int_t value = 0;
+    auto* branch = tree.Branch("value", &value, "value/I");
+    if (!branch)
+    {
+        throw std::runtime_error("Cannot create sparse prefetch branch");
+    }
+    tree.SetAutoFlush(0);
+    for (int i = 0; i < 12; ++i)
+    {
+        value = i;
+        tree.Fill();
+        if (i % 2 == 1 && tree.FlushBaskets() < 0)
+        {
+            throw std::runtime_error("Cannot flush sparse prefetch basket");
+        }
+    }
+    tree.Write();
+    TestEvent event;
+    auto* pointer = &event;
+    TTree indexed("IndexedPrefetch", "Four three-entry object baskets");
+    indexed.SetAutoFlush(0);
+    if (!indexed.Branch("TestEvent", "TestEvent", &pointer, 32000, 1))
+    {
+        throw std::runtime_error("Cannot create indexed prefetch branch");
+    }
+    for (int i = 0; i < 12; ++i)
+    {
+        event.run = i;
+        indexed.Fill();
+        if (i % 3 == 2 && indexed.FlushBaskets() < 0)
+        {
+            throw std::runtime_error("Cannot flush indexed prefetch basket");
+        }
+    }
+    indexed.Write();
+}
+
+static void WriteBrowserFixture(const fs::path& path)
+{
+    TFile file(path.string().c_str(), "RECREATE");
+    if (file.IsZombie())
+    {
+        throw std::runtime_error("Cannot create browser fixture");
+    }
+    TTree tree("spdsim", "Physical branch browsing fixture");
+    auto* particles = new TClonesArray("TNamed", 2);
+    auto* tracks = new TClonesArray("TNamed", 2);
+    auto* vertices = new TClonesArray("TObjString", 2);
+    tree.Branch("MCParticles", &particles, 32000, 99);
+    tree.Branch("MCTracks", &tracks, 32000, 99);
+    tree.Branch("MCVertices", &vertices, 32000, 99);
+    new ((*particles)[0]) TNamed("particle", "one");
+    new ((*tracks)[0]) TNamed("track", "one");
+    new ((*vertices)[0]) TObjString("vertex");
+    tree.Fill();
+    tree.Write();
+    tree.Write();
+    TTree auxiliary("auxiliary", "Second TTree");
+    Int_t event_id = 42;
+    auxiliary.Branch("event_id", &event_id);
+    UInt_t run_number = 296939;
+    auxiliary.Branch("EventInfoAuxDyn.runNumber", &run_number, "EventInfoAuxDyn.runNumber/i");
+    auxiliary.Fill();
+    auxiliary.Write();
+    Char_t links[128] = {};
+    Int_t key = 0;
+    TTree refs("Refs", "Independently filled reference branches");
+    auto* links_branch = refs.Branch("Links", links, "Links/C");
+    auto* keys_branch = refs.Branch("Keys", &key, "Keys/I");
+    for (const auto* value : {"/Rec", "/Trigger", "", "/Bhadron"})
+    {
+        std::snprintf(links, sizeof(links), "%s", value);
+        links_branch->Fill();
+        keys_branch->Fill();
+        ++key;
+    }
+    auto* short_branch = refs.Branch("Short", &key, "Short/I");
+    short_branch->Fill();
+    if (refs.GetEntries() != 0 || links_branch->GetEntries() != 4)
+    {
+        throw std::runtime_error("Invalid branch-filled ROOT regression fixture");
+    }
+    refs.Write();
+    TTree strings("Strings", "Ordinary ROOT strings");
+    strings.Branch("Text", links, "Text/C");
+    std::snprintf(links, sizeof(links), "%s", "normal");
+    strings.Fill();
+    strings.Write();
+    Char_t bytes[3] = {1, 2, 3};
+    TTree fixed_chars("FixedChars", "Numeric char array");
+    fixed_chars.Branch("Bytes", bytes, "Bytes[3]/B");
+    fixed_chars.Fill();
+    fixed_chars.Write();
+    auto* directory = file.mkdir("nested");
+    if (!directory)
+    {
+        throw std::runtime_error("Cannot create nested ROOT directory");
+    }
+    directory->cd();
+    TTree decay("DecayTree", "Nested physical TTree fixture");
+    Float_t b0_pt = 12.5F;
+    decay.Branch("B0_PT", &b0_pt, "B0_PT/F");
+    decay.Fill();
+    decay.Write();
+    file.cd();
+    file.Close();
+    delete particles;
+    delete tracks;
+    delete vertices;
+}
+
 int main(int argc, char** argv)
 {
     if (argc != 2)
@@ -168,6 +362,13 @@ int main(int argc, char** argv)
             page_values[i] = static_cast<double>(i);
         }
         WriteFixture(output / "serialized_page.root", 700, {page_values}, 1);
+        WriteBrowserFixture(output / "browser.root");
+        WritePrefetchFixture(output / "prefetch.root");
+        WritePhysicalSplitFixture(output / "physical_split.root");
+        WriteCompressionSectionFixture(output / "compression_sections.root");
+        WriteFixture(output / "class_collision.root", 800, {{1.0, 2.0, 3.0}}, 99, "TestEvent");
+        WriteFixture(output / "class_ambiguous.root", 800, {{1.0, 2.0, 3.0}}, 99, "Ambiguous");
+        WriteFixture(output / "class_collision_paged.root", 700, {page_values}, 1, "TestEvent");
     }
     catch (const std::exception& ex)
     {

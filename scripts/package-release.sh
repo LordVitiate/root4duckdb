@@ -237,7 +237,7 @@ mkdir -p "$stage/licenses/apache-iceberg"
 cp "$iceberg_notice" "$stage/licenses/apache-iceberg/NOTICE"
 cp "$iceberg_license" "$stage/licenses/apache-iceberg/LICENSE"
 
-third_party_sources="$PROJECT_DIR/.deps/iceberg-cpp-build/_deps"
+third_party_sources="${FETCHCONTENT_BASE_DIR:-${ROOT4DUCKDB_ICEBERG_BUILD_DIR:-$PROJECT_DIR/.deps/iceberg-cpp-build}/_deps}"
 
 if [[ -d "$third_party_sources" ]]; then
     while IFS= read -r -d '' notice; do

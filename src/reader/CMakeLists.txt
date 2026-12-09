@@ -1,12 +1,31 @@
 list(APPEND ROOT4DUCKDB_SOURCES
+    ${CMAKE_CURRENT_SOURCE_DIR}/root_path.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/root_semantic_types.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/root_scalar_actual.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/root_primitive_memory.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/root_primitive_value.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/root_primitive_conversion.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/root_offset_reader.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/root_numeric_buffer.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/root_numeric_writer.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/root_read_result.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/root_offset_value_reader.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/root_offset_cursor.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/root_path_resolver.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/root_streamer_members.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/root_object_context.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/root_object_reader.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/root_entry_reader.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/root_branch_resolver.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/root_physical_branch_resolver.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/root_branch_projection.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/root_basket_prefetch.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/root_block_decoder.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/root_physical_basket.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/root_compressed_sections.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/root_compressed_section_io.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/root_compressed_section_map.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/root_access_options.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/root_path_reader_start_result.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/root_path_read_result.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/root_path_reader.cpp
 )
 set(ROOT4DUCKDB_SOURCES ${ROOT4DUCKDB_SOURCES} PARENT_SCOPE)

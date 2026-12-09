@@ -22,7 +22,7 @@ def _check_cpp(validator: ProjectValidator) -> None:
         source
         for directory in ("src", "include", "test", "examples")
         for source in (validator.root / directory).rglob("*")
-        if source.suffix in (".cpp", ".hpp", ".h", ".C", ".c")
+        if source.suffix in (".cpp", ".hpp", ".h", ".C", ".c", ".tpp")
         and not any(part.startswith(".tmp-") for part in source.relative_to(validator.root).parts)
     ]
     for source in sources:
@@ -88,6 +88,13 @@ def _check_shell(validator: ProjectValidator) -> None:
                     validator.errors.append(
                         f"C++-style comment in Bash: {script.relative_to(validator.root)}:{number}"
                     )
+        if script.name == "run-integration-test.sh":
+            fixtures = set()
+            for match in re.finditer(r'^\s*cat > "\$WORK_DIR/([^"\n]+\.sql)"', script.read_text(), re.MULTILINE):
+                name = match.group(1)
+                if name in fixtures:
+                    validator.errors.append(f"duplicate integration SQL fixture: {name}")
+                fixtures.add(name)
         try:
             subprocess.run(["bash", "-n", str(script)], check=True, capture_output=True, text=True)
         except subprocess.CalledProcessError as exc:

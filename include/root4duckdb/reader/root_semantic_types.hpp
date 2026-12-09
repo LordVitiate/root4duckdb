@@ -1,11 +1,12 @@
 #ifndef ROOT4DUCKDB_READER_ROOT_SEMANTIC_TYPES_HPP
 #define ROOT4DUCKDB_READER_ROOT_SEMANTIC_TYPES_HPP
 
-#include "root4duckdb/reader/root_primitive_value.hpp"
+#include "root4duckdb/reader/root_read_result.hpp"
 
 #include "duckdb.hpp"
 
 #include <cstdint>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -60,7 +61,6 @@ std::string ExtractInnerType(const std::string& container_type);
 LogicalType RootTypeToLogicalType(const std::string& raw_type);
 LogicalType RootTypeToScanLogicalType(const std::string& raw_type, bool is_string, bool is_primitive);
 bool IsLosslessDoubleBackedType(const std::string& raw_type);
-double ReadPrimitiveAsDouble(void* pointer, const std::string& raw_type);
 
 /// One resolved semantic step through a ROOT object or container.
 struct PathLevel
@@ -79,10 +79,39 @@ struct PathLevel
     std::vector<uint32_t> array_dimensions;
     TClass* klass = nullptr;
     TClass* element_class = nullptr;
+    MemoryPrimitiveKind memory_kind = MemoryPrimitiveKind::UNKNOWN;
+    bool value_is_primitive = false;
+    bool value_is_string = false;
+    bool value_is_tstring = false;
+    uint32_t contiguous_stride = 0;
 };
 
-/// One immediate child returned by metadata-only semantic browsing.
-struct SemanticPathChild
+/// Resolves immutable memory-access metadata before event traversal.
+void ResolvePathLevelAccess(PathLevel& level);
+
+/// Enforces the public relation selector contract independently of storage format.
+void RequireRelationTarget(const PathLevel& terminal, const std::string& canonical);
+
+/// One immediate child returned by ROOT metadata browsing.
+struct RootPhysicalMetadata
+{
+    std::string tree_name;
+    std::string branch_name;
+    std::string parent_branch;
+    std::string branch_class;
+    std::string clones_element_type;
+    int64_t key_cycle = 0;
+    int64_t tree_entries = 0;
+    int64_t top_level_branch_count = 0;
+    int64_t max_branch_depth = 0;
+    int64_t branch_depth = 0;
+    int64_t branch_entries = 0;
+    int64_t compressed_bytes = 0;
+    int64_t leaf_count = 0;
+    bool has_subbranches = false;
+};
+
+struct RootPathChild
 {
     std::string path;
     std::string name;
@@ -93,6 +122,7 @@ struct SemanticPathChild
     bool is_container = false;
     bool is_fixed_array = false;
     bool is_pointer = false;
+    std::optional<RootPhysicalMetadata> physical;
 };
 
 /// Primitive children selected when binding a relation path.
@@ -101,28 +131,6 @@ struct SemanticPathSelection
     std::string bind_prefix;
     std::vector<std::string> primitive_paths;
     std::set<std::string> child_paths;
-};
-
-/// Flattened values and indices produced by direct semantic reads.
-struct ReadResult
-{
-    std::vector<std::string> strings;
-    std::vector<RootPrimitiveValue> numbers;
-    std::vector<bool> is_string_flag;
-    std::vector<int64_t> entry_ids;
-    std::vector<std::vector<int>> vector_indices;
-    std::vector<std::string> vector_names;
-    std::string source_path;
-
-    size_t size() const;
-    bool empty() const;
-    void Clear();
-    void AddString(const std::string& value, int64_t entry_id, const std::vector<int32_t>& indices,
-                   const std::vector<std::string>& index_names);
-    void AddNumber(const RootPrimitiveValue& value, int64_t entry_id, const std::vector<int32_t>& indices,
-                   const std::vector<std::string>& index_names);
-    void AddNumber(double value, int64_t entry_id, const std::vector<int32_t>& indices,
-                   const std::vector<std::string>& index_names);
 };
 
 /// Physical branch selected for basket metadata and serialized decoding.

@@ -1,85 +1,47 @@
 #include "root4duckdb/reader/root_semantic_types.hpp"
+#include "root4duckdb/reader/root_path.hpp"
 
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
 #include <limits>
-#include <sstream>
 #include <utility>
 
 namespace duckdb::rootlake
 {
 
+void RequireRelationTarget(const PathLevel& terminal, const std::string& canonical)
+{
+    if ((terminal.is_primitive || terminal.is_string) && !terminal.is_fixed_array && !terminal.is_container)
+    {
+        throw InvalidInputException("read_root path_prefix must select an object or collection, not scalar leaf '" +
+                                    canonical + "'; select its parent object and project column '" + terminal.name +
+                                    "' instead");
+    }
+}
+
 std::string NormalizePath(std::string path)
 {
-    if (path.empty())
+    RootPath parsed(std::move(path));
+    if (parsed.Canonical().empty())
     {
         throw InvalidInputException("ROOT logical path is empty");
     }
-    if (path.front() != '/')
-    {
-        path.insert(path.begin(), '/');
-    }
-    while (path.size() > 1 && path.back() == '/')
-    {
-        path.pop_back();
-    }
-    return path;
+    return parsed.Canonical();
 }
 
 ParsedPath ParsePathPrefix(const std::string& raw_path)
 {
+    const RootPath path(raw_path);
     ParsedPath result;
-    std::string path = raw_path;
-    if (!path.empty() && path.front() == '/')
-    {
-        path.erase(path.begin());
-    }
-    if (path.rfind("events/", 0) == 0)
-    {
-        path.erase(0, 8);
-    }
-    std::stringstream stream(path);
-    std::string component;
-    while (std::getline(stream, component, '/'))
-    {
-        if (component.empty())
-        {
-            continue;
-        }
-        if (result.root_class.empty())
-        {
-            result.root_class = component;
-        }
-        else
-        {
-            result.fields.push_back(component);
-        }
-    }
+    result.root_class = std::string(path.RootClass());
+    result.fields = path.Fields();
     return result;
 }
 
 ParsedPath ParsePath(const std::string& raw_path)
 {
-    const auto path = NormalizePath(raw_path);
-    ParsedPath result;
-    std::stringstream stream(path.substr(1));
-    std::string component;
-    while (std::getline(stream, component, '/'))
-    {
-        if (component.empty())
-        {
-            continue;
-        }
-        if (result.root_class.empty())
-        {
-            result.root_class = component;
-        }
-        else
-        {
-            result.fields.push_back(component);
-        }
-    }
+    const auto result = ParsePathPrefix(raw_path);
     if (result.root_class.empty() || result.fields.empty())
     {
         throw InvalidInputException("Expected a leaf path such as /PaEvent/vecHit/u, got: " + raw_path);
@@ -135,7 +97,7 @@ std::vector<std::string> TemplateArguments(const std::string& raw_type)
         return {};
     }
     std::vector<std::string> result;
-    int depth = 0;
+    size_t depth = 0;
     size_t token_begin = open + 1;
     for (size_t i = open + 1; i < raw_type.size(); ++i)
     {
@@ -199,7 +161,6 @@ FixedArrayTypeInfo ParseFixedArrayType(const std::string& raw_type)
     result.base_type.resize(first_bracket);
     result.base_type = TrimType(result.base_type);
     size_t position = 0;
-    result.length = 1;
     while (position < suffix.size())
     {
         const auto open = suffix.find('[', position);
@@ -520,11 +481,6 @@ bool IsLosslessDoubleBackedType(const std::string& raw_type)
     default:
         return false;
     }
-}
-
-double ReadPrimitiveAsDouble(void* pointer, const std::string& raw_type)
-{
-    return RootPrimitiveValue::FromPointer(pointer, raw_type).AsDouble();
 }
 
 } // namespace duckdb::rootlake

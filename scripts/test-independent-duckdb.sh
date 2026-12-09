@@ -70,6 +70,37 @@ export LD_LIBRARY_PATH="$LIB_PATH${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
 mkdir -p "$WORK_DIR/data" "$WORK_DIR/build"
 
+# Reject bad runtime candidates before loading ROOT, in independent host processes.
+FAKE_ROOT="$(mktemp -d "$WORK_DIR/runtime-diagnostics.XXXXXX")"
+mkdir -p "$FAKE_ROOT/bin" "$FAKE_ROOT/include" "$FAKE_ROOT/lib" "$FAKE_ROOT/empty"
+cat > "$FAKE_ROOT/bin/root-config" <<'SH'
+#!/bin/sh
+prefix="${0%/bin/root-config}"
+case "$1" in
+    --prefix) printf '%s\n' "$prefix" ;;
+    --incdir) printf '%s\n' "$prefix/include" ;;
+    --libdir) printf '%s\n' "$prefix/lib" ;;
+    --version) printf '%s\n' '0.0.0' ;;
+    *) exit 2 ;;
+esac
+SH
+chmod +x "$FAKE_ROOT/bin/root-config"
+expect_runtime_failure() {
+    local expected="$1" path="$2" status=0
+    env -u ROOT4DUCKDB_ROOT_CONFIG ROOTSYS="$FAKE_ROOT/empty" PATH="$path" \
+        "$DUCKDB_BIN" -unsigned -bail :memory: -c "LOAD '$EXT';" > "$FAKE_ROOT/load.log" 2>&1 || status=$?
+    if ((status == 0)) || ! grep -Fq "$expected" "$FAKE_ROOT/load.log" ||
+       ! grep -Fq 'ROOTSYS=' "$FAKE_ROOT/load.log"; then
+        cat "$FAKE_ROOT/load.log" >&2
+        fail "Runtime discovery did not retain diagnostic: $expected"
+    fi
+}
+expect_runtime_failure 'root-config not found' "$FAKE_ROOT/empty"
+expect_runtime_failure 'incomplete ROOT installation: cannot read' "$FAKE_ROOT/bin"
+touch "$FAKE_ROOT/include/Rtypes.h"
+expect_runtime_failure 'ROOT version mismatch: built with' "$FAKE_ROOT/bin"
+echo '[OK] independent runtime discovery diagnostics'
+
 echo '=== INDEPENDENT DUCKDB ==='
 "$DUCKDB_BIN" --version
 echo '=== ROOT ==='

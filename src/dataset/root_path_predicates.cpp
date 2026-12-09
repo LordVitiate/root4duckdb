@@ -1,18 +1,20 @@
-#include "root4duckdb/dataset/root_dataset_pruning.hpp"
+#include "root4duckdb/dataset/root_path_predicates.hpp"
+#include "root4duckdb/dataset/root_dataset_bind_data.hpp"
+#include "root4duckdb/dataset/root_dataset_catalog.hpp"
+#include "root4duckdb/reader/root_semantic_types.hpp"
+
+#include "duckdb/common/exception.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <limits>
+#include <utility>
+
+#include <nlohmann/json.hpp>
 
 namespace duckdb::rootlake
 {
 
-idx_t DatasetGlobalState::MaxThreads() const
-{
-    if (metadata_count_only)
-    {
-        return 1;
-    }
-    return std::max<idx_t>(
-        1, std::min<idx_t>(worker_limit, std::min<idx_t>(task_groups.size(),
-                                                         static_cast<idx_t>(GlobalTableFunctionState::MAX_THREADS))));
-}
 
 bool RequiresTypedDatasetValue(const LogicalType& type)
 {
@@ -212,10 +214,10 @@ void ParsePathPredicates(const RootDatasetCatalog& catalog, DatasetBindData& bin
         predicate.op = ParsePathPredicateOp(item.at("op").get<std::string>());
         const auto quantifier = item.value("quantifier", std::string("any"));
         predicate.require_all_values = quantifier == "all";
-        if (quantifier != "any" && quantifier != "all")
+        predicate.select_matching_values = quantifier == "matching";
+        if (quantifier != "any" && quantifier != "all" && quantifier != "matching")
         {
-            throw InvalidInputException("path predicate quantifier "
-                                        "must be any or all");
+            throw InvalidInputException("path predicate quantifier must be any, all or matching");
         }
         // Resolve physical type BEFORE parsing constants.
         predicate.schemas = catalog.LoadPathSchemas(predicate.path, predicate.value_type, predicate.schema_lookup);
@@ -272,7 +274,7 @@ void ParsePathPredicates(const RootDatasetCatalog& catalog, DatasetBindData& bin
     }
 }
 
-static bool PathPredicateValueMatches(const PathPredicateBinding& predicate, const RootPrimitiveValue& value)
+bool PathPredicateValueMatches(const PathPredicateBinding& predicate, const RootPrimitiveValue& value)
 {
 
     const auto compare = [&](const RootPrimitiveValue& constant)
@@ -305,26 +307,19 @@ static bool PathPredicateValueMatches(const PathPredicateBinding& predicate, con
     return false;
 }
 
-bool PathPredicateEventMatches(const PathPredicateBinding& predicate, const std::vector<RootPrimitiveValue>& values)
+bool PathPredicateEventMatches(const PathPredicateBinding& predicate, const RootNumericBuffer& values)
 {
 
     if (values.empty())
     {
         return false;
     }
-    if (predicate.require_all_values)
+    return values.Visit([&](const auto& native)
     {
-        return std::all_of(values.begin(), values.end(),
-                           [&](const RootPrimitiveValue& value)
-                           {
-                               return PathPredicateValueMatches(predicate, value);
-                           });
-    }
-    return std::any_of(values.begin(), values.end(),
-                       [&](const RootPrimitiveValue& value)
-                       {
-                           return PathPredicateValueMatches(predicate, value);
-                       });
+        const auto matches = [&](auto value) { return PathPredicateValueMatches(predicate, MakeRootPrimitive(value)); };
+        return predicate.require_all_values ? std::all_of(native.begin(), native.end(), matches)
+                                            : std::any_of(native.begin(), native.end(), matches);
+    });
 }
 
 } // namespace duckdb::rootlake

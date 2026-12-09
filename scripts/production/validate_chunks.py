@@ -32,38 +32,38 @@ def main() -> None:
 
     for chunk_id, chunk in expected.items():
         directory = chunks_dir / chunk_id
-        success_path = directory / "_SUCCESS.json"
+        success_path = directory / "checkpoint.json"
         result: dict[str, object] = {"chunk_id": chunk_id, "state": "missing"}
         if success_path.is_file():
             try:
                 success = json.loads(success_path.read_text())
-                current = json.loads((directory / "current.json").read_text())
                 expected_sources = {row["source_id"] for row in chunk["files"]}
                 actual_sources = set(success.get("source_ids", []))
-                tables = current.get("tables", {})
+                tables = success.get("tables", {})
                 table_paths: list[Path] = []
                 checksums = success.get("checksums", {})
-                checksum_ok = True
+                checksum_ok = set(tables) == {"files", "schemas", "access", "baskets"}
                 for value in tables.values():
                     path = Path(value)
-                    if not path.is_absolute():
-                        path = directory / path
+                    if path.is_absolute():
+                        raise ValueError("absolute checkpoint path")
+                    path = (directory / path).resolve()
+                    if not path.is_relative_to(directory.resolve()):
+                        raise ValueError("checkpoint path escapes chunk")
                     table_paths.append(path)
-                    rel = str(path.relative_to(directory))
+                    rel = str(path.relative_to(directory.resolve()))
                     checksum_ok &= path.is_file() and checksums.get(rel) == sha256_file(path)
                 valid = (
-                    success.get("format") == "root4duckdb-chunk-success-v2"
+                    success.get("format") == "root4duckdb-chunk-checkpoint-v3"
                     and success.get("state") == "succeeded"
                     and success.get("chunk_id") == chunk_id
                     and success.get("plan_fingerprint") == plan["fingerprint"]
                     and success.get("manifest_fingerprint") == plan["manifest_fingerprint"]
                     and success.get("dictionary_fingerprint") == plan["dictionary_fingerprint"]
-                    and success.get("snapshot_id") == current.get("snapshot_id")
-                    and current.get("index_version") == 12
-                    and current.get("chunk_id") == chunk_id
-                    and current.get("manifest_fingerprint") == plan["manifest_fingerprint"]
+                    and success.get("snapshot_id")
+                    and success.get("index_version") == 12
                     and success.get("schema_fingerprint")
-                    and success.get("schema_fingerprint") == current.get("schema_fingerprint")
+                    and success.get("schema_fingerprint") == checksums.get(tables.get("schemas"))
                     and actual_sources == expected_sources
                     and not (actual_sources & seen_sources)
                     and checksum_ok
@@ -74,7 +74,7 @@ def main() -> None:
                 result = {
                     "chunk_id": chunk_id,
                     "state": "succeeded" if valid else "stale",
-                    "snapshot_id": current.get("snapshot_id"),
+                    "snapshot_id": success.get("snapshot_id"),
                     "source_ids": sorted(actual_sources),
                     "file_count": len(actual_sources),
                     "table_files": [str(path) for path in table_paths],

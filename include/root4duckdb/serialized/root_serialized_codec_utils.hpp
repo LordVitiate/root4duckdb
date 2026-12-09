@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <type_traits>
 
 namespace duckdb::rootlake::serialized_codec
 {
@@ -37,6 +38,8 @@ class CheckedByteCursor final
     size_t offset = 0;
 };
 
+template <class T> T ReadBigEndian(const uint8_t* pointer);
+
 /// Reads an unsigned big-endian 16-bit integer.
 /// The caller must already have validated the input span.
 uint16_t ReadBE16(const uint8_t* pointer);
@@ -55,5 +58,7 @@ bool DecodePrimitive(const uint8_t* pointer, SerializedPrimitiveKind kind, RootP
 std::string NormalizePrimitiveType(std::string type);
 
 } // namespace duckdb::rootlake::serialized_codec
+
+#include "root4duckdb/serialized/root_serialized_codec_utils.tpp"
 
 #endif

@@ -1,7 +1,7 @@
 -- One folder, one real local Apache Iceberg SqlCatalog + SQLite warehouse.
 SET threads = 8;
-SET root_max_in_flight_files = 0; -- derive from threads + root_memory_limit
-SET root_memory_limit = '8GB';
+SET root_max_in_flight_files = 0; -- derive from threads + DuckDB memory_limit
+SET memory_limit = '8GB';
 
 SELECT *
 FROM root_build_dataset_index(

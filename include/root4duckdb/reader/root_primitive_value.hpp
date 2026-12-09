@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <string>
+#include <type_traits>
 
 namespace duckdb::rootlake
 {
@@ -14,7 +15,7 @@ enum class RootPrimitiveKind : uint8_t
     FLOATING
 };
 
-/// Exact numeric transport shared by object and serialized readers.
+/// Exact scalar numeric value used by comparisons, statistics and SQL conversion.
 struct RootPrimitiveValue
 {
     RootPrimitiveKind kind = RootPrimitiveKind::FLOATING;
@@ -22,11 +23,13 @@ struct RootPrimitiveValue
     uint64_t unsigned_value = 0;
     double floating_value = 0.0;
 
+    void AssignSigned(int64_t value) noexcept;
+    void AssignUnsigned(uint64_t value) noexcept;
+    void AssignFloating(double value) noexcept;
+
     static RootPrimitiveValue Signed(int64_t value);
     static RootPrimitiveValue Unsigned(uint64_t value);
     static RootPrimitiveValue Floating(double value);
-    static RootPrimitiveValue FromPointer(void* pointer, const std::string& raw_type);
-    static RootPrimitiveValue FromDouble(double value, const std::string& raw_type);
 
     int64_t AsSigned() const;
     uint64_t AsUnsigned() const;
@@ -38,6 +41,10 @@ struct RootPrimitiveValue
     template <class T> T AsInteger() const;
 };
 
+template <class T> RootPrimitiveValue MakeRootPrimitive(T value) noexcept;
+
 } // namespace duckdb::rootlake
+
+#include "root4duckdb/reader/root_primitive_value.tpp"
 
 #endif

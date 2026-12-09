@@ -14,13 +14,13 @@ struct RootRuntimeSettings
 {
     idx_t threads = 1;
     idx_t max_in_flight_files = 1;
-    idx_t memory_limit_bytes = 0;
+    idx_t available_memory_bytes = 0;
     idx_t estimated_worker_bytes = 0;
     uint32_t bloom_bytes = 0;
 
-    /// Resolves explicit settings and resource-aware defaults.
-    static RootRuntimeSettings From(ClientContext& context, idx_t file_count, idx_t basket_count_hint = 0,
-                                    idx_t work_unit_count = 0);
+    static RootRuntimeSettings From(ClientContext& context);
+    idx_t ResolveWorkers(const char* operation, idx_t work_units, idx_t requested_threads,
+                         idx_t file_cap, idx_t memory_budget, idx_t reader_bytes) const;
 };
 
 /// Registers extension-wide ROOT execution settings.

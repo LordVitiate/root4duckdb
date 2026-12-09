@@ -68,6 +68,12 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     )
 endif()
 
+option(ROOT4DUCKDB_BUILD_BENCHMARKS "Build Google Benchmark performance suites" OFF)
+option(ROOT4DUCKDB_BUILD_BENCHMARK_FIXTURES "Build synthetic ROOT fixture generator" OFF)
+if(ROOT4DUCKDB_BUILD_BENCHMARKS OR ROOT4DUCKDB_BUILD_BENCHMARK_FIXTURES)
+    add_subdirectory(benchmark)
+endif()
+
 install(
     TARGETS ${EXTENSION_NAME}
     EXPORT "${DUCKDB_EXPORT_SET}"

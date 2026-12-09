@@ -83,42 +83,10 @@ def validate(config: dict, paths: dict[str, str]) -> None:
          "--output", paths["validation"]])
 
 
-def commit(config: dict, paths: dict[str, str]) -> None:
-    iceberg = config["iceberg"]
-    if not iceberg["enabled"]:
-        print("[INFO] Iceberg commit disabled")
-        return
-    run([str(Path(config["project_dir"]) / "scripts/production/commit_iceberg.sh"),
-         "--duckdb", config["duckdb"], "--attach-sql", config["attach_sql"],
-         "--catalog", iceberg["catalog"], "--namespace", iceberg["namespace"],
-         "--prefix", iceberg["prefix"], "--plan", paths["plan"],
-         "--chunks-dir", config["chunks_dir"], "--status", paths["commit_status"]])
-
-
-def compact(config: dict, paths: dict[str, str]) -> None:
-    if not config["iceberg"]["enabled"]:
-        return
-    command = [str(Path(config["project_dir"]) / "scripts/production/compact_iceberg.sh"),
-               "--duckdb", config["duckdb"], "--attach-sql", config["attach_sql"],
-               "--status", paths["compact_status"]]
-    if config.get("compaction_sql"):
-        command += ["--compaction-sql", config["compaction_sql"]]
-    run(command)
-
-
-def cleanup(config: dict, paths: dict[str, str], delete: bool) -> None:
-    command = [sys.executable, str(Path(config["project_dir"]) / "scripts/production/cleanup_orphans.py"),
-               "--root", config["chunks_dir"], "--output", paths["cleanup_status"]]
-    if delete:
-        command.append("--delete")
-    run(command)
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description="Scheduler-neutral production reference runner")
     parser.add_argument("--config", required=True)
     parser.add_argument("--max-parallel-chunks", type=int, default=4)
-    parser.add_argument("--cleanup-orphans", action="store_true")
     args = parser.parse_args()
     config = load_config(args.config)
     paths = artifact_paths(config)
@@ -133,10 +101,7 @@ def main() -> None:
         for future in concurrent.futures.as_completed(futures):
             future.result()
     validate(config, paths)
-    commit(config, paths)
-    compact(config, paths)
-    cleanup(config, paths, args.cleanup_orphans)
-    print("[OK] production pipeline completed")
+    print("[OK] distributed checkpoint staging completed; no catalog was published")
 
 
 if __name__ == "__main__":

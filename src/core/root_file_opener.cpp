@@ -1,6 +1,9 @@
 #include "root4duckdb/core/root_file_opener.hpp"
+#include "root4duckdb/core/root_missing_dictionary_scope.hpp"
 
 #include "duckdb/common/exception.hpp"
+
+#include <Compression.h>
 
 #include <algorithm>
 #include <chrono>
@@ -13,26 +16,6 @@
 
 namespace duckdb::rootlake
 {
-
-RootFileOpenResult::operator bool() const
-{
-    return file && !file->IsZombie();
-}
-
-RootFileUnavailableException::RootFileUnavailableException(std::string message, uint32_t attempts, uint64_t elapsed_us)
-    : std::runtime_error(std::move(message)), attempts_(attempts), elapsed_us_(elapsed_us)
-{
-}
-
-uint32_t RootFileUnavailableException::Attempts() const noexcept
-{
-    return attempts_;
-}
-
-uint64_t RootFileUnavailableException::ElapsedUs() const noexcept
-{
-    return elapsed_us_;
-}
 
 namespace
 {
@@ -62,6 +45,27 @@ void ConfigureRemoteTimeoutDefaults()
                    });
 }
 
+void WarnRootCodecFallbackOnce(const std::string& path, TFile& file)
+{
+    const auto algorithm = file.GetCompressionAlgorithm();
+    if (file.GetCompressionLevel() <= 0 || algorithm == ROOT::RCompressionSetting::EAlgorithm::kUseGlobal ||
+        algorithm == ROOT::RCompressionSetting::EAlgorithm::kInherit ||
+        algorithm == ROOT::RCompressionSetting::EAlgorithm::kZLIB)
+    {
+        return;
+    }
+    static std::mutex mutex;
+    static std::set<std::string> emitted;
+    const std::lock_guard<std::mutex> guard(mutex);
+    if (emitted.insert(path).second)
+    {
+        std::fprintf(stderr,
+                     "[ROOT4DUCKDB][WARN][ROOT_CODEC_FALLBACK] path=%s configured_algorithm=%d "
+                     "reason=non-ZLIB ROOT compression; using ROOT native decompressor\n",
+                     path.c_str(), static_cast<int>(algorithm));
+    }
+}
+
 void WarnUnavailableOnce(const std::string& path, const RootFileOpenResult& result)
 {
     static std::mutex mutex;
@@ -83,6 +87,7 @@ void WarnUnavailableOnce(const std::string& path, const RootFileOpenResult& resu
 
 RootFileOpenResult OpenRootFile(const std::string& path, uint32_t max_attempts)
 {
+    RootMissingDictionaryScope dictionary_diagnostics;
     ConfigureRemoteTimeoutDefaults();
     RootFileOpenResult result;
     max_attempts = std::max<uint32_t>(1, max_attempts);
@@ -119,6 +124,7 @@ RootFileOpenResult OpenRootFile(const std::string& path, uint32_t max_attempts)
     result.elapsed_us = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count());
     if (result)
     {
+        WarnRootCodecFallbackOnce(path, *result.file);
         result.error = "ok";
     }
     else

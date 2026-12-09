@@ -1,11 +1,18 @@
-#include "root4duckdb/direct/root_scan_internal.hpp"
+#include "root4duckdb/direct/root_scan_special_modes.hpp"
+#include "root4duckdb/direct/root_scan_entry.hpp"
+#include "root4duckdb/histogram/root_histogram_materializer.hpp"
+#include "root4duckdb/reader/root_scalar_actual.hpp"
 
-namespace duckdb
+#include "duckdb/common/exception.hpp"
+
+#include <mutex>
+#include <vector>
+
+namespace duckdb::rootlake::direct::execution
 {
 
-void RootScanExecutor::ProcessHistogramMode(ClientContext& context, const RootScanBindData& bind_data,
-                                            RootScanGlobalState& gstate, RootScanLocalState& lstate,
-                                            DataChunk& output) const
+void ProcessHistogramMode(ClientContext& context, const RootScanBindData& bind_data, RootScanGlobalState& gstate,
+                          RootScanLocalState& lstate, DataChunk& output)
 {
     const auto* histogram_mode = bind_data.HistogramMode();
     if (!histogram_mode || !histogram_mode->object)
@@ -13,6 +20,7 @@ void RootScanExecutor::ProcessHistogramMode(ClientContext& context, const RootSc
         throw InternalException("ROOT histogram object is unavailable");
     }
     idx_t output_count = 0;
+    const rootlake::RootHistogramMaterializer materializer;
     std::vector<rootlake::RootScalarActual> row_values;
     while (output_count < STANDARD_VECTOR_SIZE)
     {
@@ -24,38 +32,16 @@ void RootScanExecutor::ProcessHistogramMode(ClientContext& context, const RootSc
             }
         }
         const auto row = lstate.local_current_row++;
-        rootlake::MaterializeRootHistogramRow(histogram_mode->binding, *histogram_mode->object, row, row_values);
-        bool passes = true;
-        if (gstate.filters)
+        materializer.MaterializeRow(histogram_mode->binding, *histogram_mode->object, row, row_values);
+        if (gstate.filters && !EvaluateRootScanFilters(context, lstate.filter_evaluator, *gstate.filters,
+                                                        gstate.scan_column_ids, [&](idx_t column)
         {
-            for (const auto& filter : *gstate.filters)
+            if (column == COLUMN_IDENTIFIER_ROW_ID)
             {
-                if (filter.GetIndex().GetIndex() >= gstate.scan_column_ids.size())
-                {
-                    continue;
-                }
-                const auto column = gstate.scan_column_ids[filter.GetIndex().GetIndex()];
-                rootlake::RootScalarActual actual;
-                if (column == COLUMN_IDENTIFIER_ROW_ID)
-                {
-                    actual = rootlake::RootScalarActual ::Unsigned(row, LogicalType(LogicalTypeId::UBIGINT));
-                }
-                else if (column < row_values.size())
-                {
-                    actual = row_values[column];
-                }
-                else
-                {
-                    actual = rootlake::RootScalarActual ::Null(LogicalType::SQLNULL);
-                }
-                if (!lstate.filter_evaluator.Evaluate(context, filter.Filter(), actual))
-                {
-                    passes = false;
-                    break;
-                }
+                return RootScalarActual::Unsigned(row, LogicalType(LogicalTypeId::UBIGINT));
             }
-        }
-        if (!passes)
+            return column < row_values.size() ? row_values[column] : RootScalarActual::Null(LogicalType::SQLNULL);
+        }))
         {
             continue;
         }
@@ -70,7 +56,7 @@ void RootScanExecutor::ProcessHistogramMode(ClientContext& context, const RootSc
             }
             else if (column < row_values.size())
             {
-                rootlake::WriteRootHistogramActual(vector, output_count, row_values[column]);
+                materializer.WriteActual(vector, output_count, row_values[column]);
             }
             else
             {
@@ -82,9 +68,8 @@ void RootScanExecutor::ProcessHistogramMode(ClientContext& context, const RootSc
     output.SetCardinalityUnsafe(output_count);
 }
 
-void RootScanExecutor::ProcessBrowseMode(ClientContext& context, const RootScanBindData& bind_data,
-                                         RootScanGlobalState& gstate, RootScanLocalState& lstate,
-                                         DataChunk& output) const
+void ProcessBrowseMode(ClientContext& context, const RootScanBindData& bind_data, RootScanGlobalState& gstate,
+                       RootScanLocalState& lstate, DataChunk& output)
 {
     const auto* browse_mode = bind_data.BrowseMode();
     if (!browse_mode)
@@ -103,28 +88,12 @@ void RootScanExecutor::ProcessBrowseMode(ClientContext& context, const RootScanB
     size_t i = start;
     for (; i < children.size() && count < STANDARD_VECTOR_SIZE; ++i)
     {
-        bool passes = true;
-        if (gstate.filters)
+        if (gstate.filters && !EvaluateRootScanFilters(context, lstate.filter_evaluator, *gstate.filters,
+                                                        gstate.scan_column_ids, [&](idx_t column)
         {
-            for (const auto& filter : *gstate.filters)
-            {
-                if (filter.GetIndex().GetIndex() >= gstate.scan_column_ids.size())
-                {
-                    continue;
-                }
-                const auto column = gstate.scan_column_ids[filter.GetIndex().GetIndex()];
-                const auto actual = column == COLUMN_IDENTIFIER_ROW_ID
-                                        ? rootlake::RootScalarActual::Event(i)
-                                        : (column == 0 ? rootlake::RootScalarActual::String(children[i])
-                                                       : rootlake::RootScalarActual::Null(LogicalType::SQLNULL));
-                if (!lstate.filter_evaluator.Evaluate(context, filter.Filter(), actual))
-                {
-                    passes = false;
-                    break;
-                }
-            }
-        }
-        if (!passes)
+            return column == COLUMN_IDENTIFIER_ROW_ID ? RootScalarActual::Event(i)
+                 : column == 0 ? RootScalarActual::String(children[i]) : RootScalarActual::Null(LogicalType::SQLNULL);
+        }))
         {
             continue;
         }
@@ -153,19 +122,4 @@ void RootScanExecutor::ProcessBrowseMode(ClientContext& context, const RootScanB
     output.SetCardinalityUnsafe(count);
 }
 
-rootlake::RootScalarActual PrimitiveScalarActual(const LogicalType& logical_type,
-                                                 const rootlake::RootPrimitiveValue& value)
-{
-    switch (value.kind)
-    {
-    case rootlake::RootPrimitiveKind::SIGNED:
-        return rootlake::RootScalarActual::Signed(value.signed_value, logical_type);
-    case rootlake::RootPrimitiveKind::UNSIGNED:
-        return rootlake::RootScalarActual::Unsigned(value.unsigned_value, logical_type);
-    case rootlake::RootPrimitiveKind::FLOATING:
-        return rootlake::RootScalarActual::Numeric(logical_type, value.floating_value);
-    }
-    return rootlake::RootScalarActual::Null(logical_type);
-}
-
-} // namespace duckdb
+} // namespace duckdb::rootlake::direct::execution

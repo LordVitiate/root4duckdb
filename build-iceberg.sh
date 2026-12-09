@@ -4,7 +4,7 @@ set -euo pipefail
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEPS_DIR="$PROJECT_DIR/.deps"
 SOURCE_DIR="$DEPS_DIR/iceberg-cpp-src"
-BUILD_DIR="$DEPS_DIR/iceberg-cpp-build"
+BUILD_DIR="${ROOT4DUCKDB_ICEBERG_BUILD_DIR:-$DEPS_DIR/iceberg-cpp-build}"
 PREFIX="$DEPS_DIR/iceberg-cpp"
 BUILD_ENV="$DEPS_DIR/build-env.sh"
 ICEBERG_ENV="$DEPS_DIR/iceberg-env.sh"
@@ -27,6 +27,12 @@ Options:
   -j, --jobs N       Parallel build jobs (default: 4)
   --clean            Rebuild Iceberg from a clean build/install tree
   -h, --help         Show this help
+
+Set ROOT4DUCKDB_ICEBERG_BUILD_DIR to a fresh node-local directory for
+compilation and dependency extraction. The installation remains in .deps.
+For an external build directory, use a fresh directory instead of --clean.
+Set FETCHCONTENT_BASE_DIR to keep third-party source extraction and builds
+on local storage while retaining the main build directory and install prefix.
 
 To select a compiler explicitly, set CC and CXX before this command. The same
 compiler is then reused automatically by build-root4duckdb.sh.
@@ -209,6 +215,9 @@ elif disabled not in text:
     raise SystemExit("[ERROR] Unexpected Iceberg CMake warning policy")
 PY
 
+# Keep the pinned upstream reader safe when initialization fails.
+python3 "$PROJECT_DIR/scripts/patch-iceberg-reader.py" "$SOURCE_DIR"
+
 # Keep a failed build resumable. --clean is the explicit reset path.
 mkdir -p "$BUILD_DIR" "$PREFIX"
 
@@ -241,6 +250,9 @@ cmake \
     -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
     -DCMAKE_INSTALL_RPATH='$ORIGIN' \
     -DCMAKE_SHARED_LINKER_FLAGS="$shared_linker_flags" \
+    -DARROW_WITH_ZSTD=ON \
+    -DFETCHCONTENT_BASE_DIR="${FETCHCONTENT_BASE_DIR:-$BUILD_DIR/_deps}" \
+    -DFETCHCONTENT_SOURCE_DIR_BOOST="${FETCHCONTENT_SOURCE_DIR_BOOST:-}" \
     -DICEBERG_BUILD_TESTS=OFF \
     -DICEBERG_BUILD_EXAMPLES=OFF \
     -DICEBERG_BUILD_REST=OFF \
@@ -261,6 +273,8 @@ cat > "$PREFIX/$MARKER_NAME" <<MARKER
 ROOT4DUCKDB_ICEBERG_LINKAGE=shared+static
 ICEBERG_TAG=$ICEBERG_TAG
 ICEBERG_COMMIT=$ICEBERG_COMMIT
+ICEBERG_READER_PATCH=$(python3 "$PROJECT_DIR/scripts/patch-iceberg-reader.py" --hash)
+ICEBERG_ZSTD=ON
 CXX=$CXX
 CXX_VERSION=$cxx_version
 MARKER

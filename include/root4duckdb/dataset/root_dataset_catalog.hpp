@@ -1,7 +1,7 @@
 #ifndef ROOT4DUCKDB_DATASET_ROOT_DATASET_CATALOG_HPP
 #define ROOT4DUCKDB_DATASET_ROOT_DATASET_CATALOG_HPP
 
-#include "root4duckdb/reader/root_semantic_reader.hpp"
+#include "root4duckdb/dataset/root_dataset_catalog_types.hpp"
 
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -13,44 +13,13 @@
 namespace duckdb::rootlake
 {
 
-/// Physical relations backing one committed dataset catalog.
-struct CatalogSources
-{
-    std::string files;
-    std::string schemas;
-    std::string access;
-    std::string baskets;
-    std::string snapshots;
-    std::string commits;
-    std::string path_sources;
-    std::string catalog_prefix;
-    std::string snapshot_id;
-    bool sql_tables = false;
-};
+/// Adds the shared SQL catalog named parameters.
+void ConfigureRootDatasetCatalogOptions(TypedKwargs& options);
 
-/// Resolved schema and access plan for one logical path.
-struct SchemaBinding
-{
-    std::string schema_id;
-    std::string column_id;
-    std::string root_class;
-    std::string root_type;
-    std::string access_plan_id;
-    std::string index_signature;
-    std::vector<PathLevel> expected_levels;
-};
-
-/// Compatible schema variants selected for a dataset scan.
-struct DatasetSchemaSet
-{
-    std::vector<SchemaBinding> schemas;
-    std::unordered_map<std::string, idx_t> lookup;
-    std::vector<std::string> index_names;
-    LogicalType value_type;
-};
-
-/// Builds a table or Parquet relation from a catalog source.
+/// Validates a native Iceberg metadata relation.
 std::string CatalogRelationSQL(const std::string& source, bool sql_tables);
+std::string CatalogIndexRelationSQL(const CatalogSources& sources, const std::string& table,
+                                    const std::vector<SchemaBinding>& schemas, const std::string& physical_snapshot);
 
 /// Resolves catalog visibility and typed access plans.
 class RootDatasetCatalog final
@@ -71,7 +40,6 @@ class RootDatasetCatalog final
 
   private:
     CatalogSources ResolveSources(const std::string& catalog_path, const named_argument_map_t& parameters) const;
-    void ResolveCommittedSnapshot();
 
     ClientContext& context;
     CatalogSources sources;
