@@ -12,6 +12,13 @@ def check_pipeline(validator: ProjectValidator) -> None:
     _check_direct_state_type_boundaries(validator)
     _check_execution_unit_dependencies(validator)
     _check_bootstrap_diagnostics(validator)
+    validator.require_tokens("Boost.Locale configure regression", validator.read("build-iceberg.sh"), (
+        '-DCMAKE_PROJECT_Boost_INCLUDE="$PROJECT_DIR/cmake/PatchBoostLocale.cmake"',
+    ))
+    validator.require_tokens("Boost.Locale header grouping", validator.read("cmake/PatchBoostLocale.cmake"), (
+        'PROJECT_VERSION VERSION_EQUAL "1.88.0"', '/include/boost" PREFIX "headers"',
+        'Unexpected Boost.Locale source grouping',
+    ))
     _check_feature_groups(validator)
     _check_module_sizes(validator)
     _check_shared_pipeline(validator)
