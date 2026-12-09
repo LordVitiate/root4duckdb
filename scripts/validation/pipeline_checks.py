@@ -221,6 +221,9 @@ def _check_bootstrap_diagnostics(validator: ProjectValidator) -> None:
     validator.require_tokens("CI bootstrap version contract", validator.read(".github/workflows/LinuxDistribution.yml"), (
         'ROOT4DUCKDB_BUILD_VERSION=', '$(cat VERSION)', 'ROOT4DUCKDB_BUILD_DUCKDB_VERSION=',
     ))
+    validator.require_tokens("Community toolchain bootstrap version contract", validator.read("scripts/prepare-community-deps.sh"), (
+        'ROOT4DUCKDB_BUILD_VERSION=', '$project_dir/VERSION', 'ROOT4DUCKDB_BUILD_DUCKDB_VERSION=',
+    ))
     validator.require_tokens("bootstrap library trace", source, (
         "static void bootstrap_trace_library(",
         'bootstrap_trace_library("before dlopen", path);',

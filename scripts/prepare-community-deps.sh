@@ -73,6 +73,7 @@ if [[ -f "$project_dir/duckdb/src/include/duckdb.h" ]]; then
     precheck_duckdb_version="${precheck_duckdb_version#v}"
     "$CC" -std=gnu11 -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion \
         -fsyntax-only -DROOT4DUCKDB_BUILD_DUCKDB_VERSION="\"$precheck_duckdb_version\"" \
+        -DROOT4DUCKDB_BUILD_VERSION="\"$(cat "$project_dir/VERSION")\"" \
         -I"$project_dir/duckdb/src/include" \
         -I"$project_dir/include" \
         "$project_dir/src/core/root_bootstrap.c"
