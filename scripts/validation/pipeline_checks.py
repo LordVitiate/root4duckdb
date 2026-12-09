@@ -218,6 +218,9 @@ def _check_execution_unit_dependencies(validator: ProjectValidator) -> None:
 def _check_bootstrap_diagnostics(validator: ProjectValidator) -> None:
     """Keep bootstrap diagnostics free of fixed-size formatting buffers."""
     source = validator.read("src/core/root_bootstrap.c")
+    validator.require_tokens("CI bootstrap version contract", validator.read(".github/workflows/LinuxDistribution.yml"), (
+        'ROOT4DUCKDB_BUILD_VERSION=', '$(cat VERSION)', 'ROOT4DUCKDB_BUILD_DUCKDB_VERSION=',
+    ))
     validator.require_tokens("bootstrap library trace", source, (
         "static void bootstrap_trace_library(",
         'bootstrap_trace_library("before dlopen", path);',

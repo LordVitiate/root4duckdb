@@ -61,6 +61,7 @@ jobs:
         run: |
           cc -std=gnu11 -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Werror=implicit-function-declaration \
             -fsyntax-only -DROOT4DUCKDB_BUILD_DUCKDB_VERSION="\"${DUCKDB_VERSION#v}\"" \
+            -DROOT4DUCKDB_BUILD_VERSION="\"$(cat VERSION)\"" \
             -I duckdb/src/include -I include src/core/root_bootstrap.c
       - name: Cache / C++ objects
         uses: hendrikmuhs/ccache-action@d62db5f07c26379fc4b4e0916f098a92573c3b03
