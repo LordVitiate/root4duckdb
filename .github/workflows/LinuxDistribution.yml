@@ -135,7 +135,7 @@ jobs:
           '
       - name: Test / physical ROOT split collections
         run: |
-          docker run --env-file=docker_env.txt -v "$PWD:/duckdb_build_dir" -v "$PWD/.ccache:/ccache_dir" -v "$RUNNER_TEMP:$RUNNER_TEMP" -e ICEBERG_TEST_DIR="$RUNNER_TEMP/root4duckdb-iceberg-test" "duckdb/${{ matrix.arch }}" sh -s <<'SH'
+          docker run --rm -i --env-file=docker_env.txt -v "$PWD:/duckdb_build_dir" -v "$PWD/.ccache:/ccache_dir" -v "$RUNNER_TEMP:$RUNNER_TEMP" -e ICEBERG_TEST_DIR="$RUNNER_TEMP/root4duckdb-iceberg-test" "duckdb/${{ matrix.arch }}" sh -s <<'SH'
           set -eu
           cd /duckdb_build_dir
           ROOT_DIR=/duckdb_build_dir/.deps/community-root
@@ -171,7 +171,7 @@ jobs:
           printf '%s\n' "$PLAN" | grep -q ROOT_STRUCTURAL_JOIN
           python3 -u test/production/test_iceberg_refresh.py build/release/duckdb build/release/extension/root/root.duckdb_extension "$ROOT_FILE" "$ROOT_DIR/bin/root"
           mkdir -p "$ICEBERG_TEST_DIR"
-          SQL="LOAD '/duckdb_build_dir/build/release/extension/root/root.duckdb_extension'; SELECT count(*) FROM root_build_index('$ROOT_FILE','spdsim','/spdsim/MCTracks/fUniqueID,/spdsim/event_x','$ICEBERG_TEST_DIR',reader_mode:='serialized',catalog_mode:='sqlite',index_threads:=1);"
+          SQL="LOAD '/duckdb_build_dir/build/release/extension/root/root.duckdb_extension'; SELECT count(*) FROM root_build_index('$ROOT_FILE','spdsim','/spdsim/MCTracks/fUniqueID,/spdsim/event_x','$ICEBERG_TEST_DIR',reader_mode:='serialized',catalog_mode:='sqlite',index_threads:=1,update_mode:='replace');"
           for generation in 1 2; do
             RESULT=$(printf '%s\n' "$SQL" | build/release/duckdb -unsigned -bail -csv -noheader :memory: | tail -1)
             test "$RESULT" = 1
@@ -180,6 +180,7 @@ jobs:
           RESULT=$(printf '%s\n' "$SQL" | build/release/duckdb -unsigned -bail -csv -noheader :memory:)
           test "$(printf '%s\n' "$RESULT" | grep -xc true)" = 3
           SH
+          test -s "$RUNNER_TEMP/root4duckdb-iceberg-test/catalog.sqlite"
       - name: Test / independent Iceberg reader
         uses: actions/setup-python@v5
         with:

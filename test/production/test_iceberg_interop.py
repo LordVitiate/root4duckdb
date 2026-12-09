@@ -29,7 +29,10 @@ def rows(arrow_table):
 class IcebergV2Interop(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        with sqlite3.connect(CATALOG / "catalog.sqlite") as connection:
+        database = CATALOG / "catalog.sqlite"
+        if not database.is_file():
+            raise AssertionError(f"Missing Iceberg fixture catalog: {database}")
+        with sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True) as connection:
             locations = dict(connection.execute(
                 "SELECT table_name, metadata_location FROM iceberg_tables WHERE table_namespace = 'root_index'"))
         if set(locations) != TABLE_NAMES:

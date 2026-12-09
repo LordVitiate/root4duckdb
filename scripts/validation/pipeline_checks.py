@@ -228,6 +228,12 @@ def _check_bootstrap_diagnostics(validator: ProjectValidator) -> None:
     validator.require_tokens("CI bootstrap version contract", validator.read(".github/workflows/LinuxDistribution.yml"), (
         'ROOT4DUCKDB_BUILD_VERSION=', '$(cat VERSION)', 'ROOT4DUCKDB_BUILD_DUCKDB_VERSION=',
     ))
+    validator.require_tokens("CI physical fixture stdin and publication contract", validator.read(".github/workflows/LinuxDistribution.yml"), (
+        'docker run --rm -i --env-file=docker_env.txt',
+        'sh -s <<\'SH\'',
+        'test -s "$RUNNER_TEMP/root4duckdb-iceberg-test/catalog.sqlite"',
+        "index_threads:=1,update_mode:='replace'",
+    ))
     validator.require_tokens("Community toolchain bootstrap version contract", validator.read("scripts/prepare-community-deps.sh"), (
         'ROOT4DUCKDB_BUILD_VERSION=', '$project_dir/VERSION', 'ROOT4DUCKDB_BUILD_DUCKDB_VERSION=',
     ))
