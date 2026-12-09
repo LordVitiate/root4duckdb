@@ -146,34 +146,34 @@ jobs:
           trap 'rm -f "$ROOT_FILE"; rm -rf "$IDX_DIR"' EXIT
           "$ROOT_DIR/bin/root" -l -b -q 'test/fixtures/make_physical.C("test/fixtures/physical.root")'
           SQL="LOAD '/duckdb_build_dir/build/release/extension/root/root.duckdb_extension'; SELECT (SELECT count(*) FROM root_describe('$ROOT_FILE','/spdsim'))=4 AND (SELECT count(*) FROM root_describe('$ROOT_FILE','/spdsim/MCTracks') WHERE name='fUniqueID' AND kind='PRIMITIVE' AND root_type='UInt_t')=1 AND (SELECT string_agg(entry_id::VARCHAR||':'||MCTracks_idx::VARCHAR||':'||fUniqueID::VARCHAR,';' ORDER BY entry_id,MCTracks_idx) FROM read_root('$ROOT_FILE', path_prefix:='/spdsim/MCTracks'))='0:0:101;0:1:102;2:0:103';"
-          RESULT=$(printf '%s\n' "$SQL" | build/release/duckdb -unsigned -csv -noheader :memory: | tail -1)
+          RESULT=$(printf '%s\n' "$SQL" | build/release/duckdb -unsigned -bail -csv -noheader :memory:)
           test "$RESULT" = true
-          SQL="LOAD '/duckdb_build_dir/build/release/extension/root/root.duckdb_extension'; SELECT count(*) FROM root_build_index('$ROOT_FILE', 'spdsim', '/spdsim/MCTracks/fUniqueID', '$IDX_DIR', reader_mode:='serialized'); SELECT string_agg(entry_id::VARCHAR||':'||MCTracks_idx::VARCHAR||':'||value::VARCHAR,';' ORDER BY entry_id,MCTracks_idx)='0:0:101;0:1:102;2:0:103' FROM read_root_dataset('$IDX_DIR','/spdsim/MCTracks/fUniqueID',reader_mode:='serialized');"
-          RESULT=$(printf '%s\n' "$SQL" | build/release/duckdb -unsigned -csv -noheader :memory: | tail -1)
+          SQL="LOAD '/duckdb_build_dir/build/release/extension/root/root.duckdb_extension'; SELECT count(*)=1 FROM root_build_index('$ROOT_FILE', 'spdsim', '/spdsim/MCTracks/fUniqueID', '$IDX_DIR', reader_mode:='serialized') WHERE status='OK'; SELECT string_agg(entry_id::VARCHAR||':'||MCTracks_idx::VARCHAR||':'||value::VARCHAR,';' ORDER BY entry_id,MCTracks_idx)='0:0:101;0:1:102;2:0:103' FROM read_root_dataset('$IDX_DIR','/spdsim/MCTracks/fUniqueID',reader_mode:='serialized');"
+          RESULT=$(printf '%s\n' "$SQL" | build/release/duckdb -unsigned -bail -csv -noheader :memory:)
+          test "$RESULT" = "$(printf 'true\ntrue')"
+          SQL="LOAD '/duckdb_build_dir/build/release/extension/root/root.duckdb_extension'; SELECT count(*)=3 AND list(fLineColor ORDER BY entry_id)=[7,8,9] AND min(fLineStyle)=2 AND max(fLineStyle)=2 AND min(fLineWidth)=3 AND max(fLineWidth)=3 FROM read_root('$ROOT_FILE',path_prefix:='/spdsim/MCEvent',reader_mode:='serialized');"
+          RESULT=$(printf '%s\n' "$SQL" | build/release/duckdb -unsigned -bail -csv -noheader :memory:)
           test "$RESULT" = true
-          SQL="LOAD '/duckdb_build_dir/build/release/extension/root/root.duckdb_extension'; SELECT count(*)=3 AND sum(fX)=24 FROM read_root('$ROOT_FILE',path_prefix:='/spdsim/MCEvent',reader_mode:='serialized');"
-          RESULT=$(printf '%s\n' "$SQL" | build/release/duckdb -unsigned -csv -noheader :memory: | tail -1)
-          test "$RESULT" = true
-          SQL="LOAD '/duckdb_build_dir/build/release/extension/root/root.duckdb_extension'; SELECT (SELECT count(*) FROM root_describe('$ROOT_FILE','/TVector3',dictionary:='$ROOT_DIR/lib/libPhysics.so') WHERE kind='PRIMITIVE')=3 AND (SELECT count(*)=1 AND sum(fX)=3 AND sum(fY)=4 AND sum(fZ)=5 FROM read_root('$ROOT_FILE',dictionary:='$ROOT_DIR/lib/libPhysics.so',path_prefix:='/TVector3',reader_mode:='serialized')) AND (SELECT count(*)=1 AND sum(fX)=3 FROM read_root('$ROOT_FILE',dictionary:='$ROOT_DIR/lib/libPhysics.so',path_prefix:='/TVector3',reader_mode:='object'));"
-          RESULT=$(printf '%s\n' "$SQL" | build/release/duckdb -unsigned -csv -noheader :memory: | tail -1)
+          SQL="LOAD '/duckdb_build_dir/build/release/extension/root/root.duckdb_extension'; SELECT (SELECT count(*) FROM root_describe('$ROOT_FILE','/TAttLine') WHERE kind='PRIMITIVE')=3 AND (SELECT count(*)=1 AND sum(fLineColor)=3 AND sum(fLineStyle)=4 AND sum(fLineWidth)=5 FROM read_root('$ROOT_FILE',path_prefix:='/TAttLine',reader_mode:='serialized')) AND (SELECT count(*)=1 AND sum(fLineColor)=3 AND sum(fLineStyle)=4 AND sum(fLineWidth)=5 FROM read_root('$ROOT_FILE',path_prefix:='/TAttLine',reader_mode:='object'));"
+          RESULT=$(printf '%s\n' "$SQL" | build/release/duckdb -unsigned -bail -csv -noheader :memory:)
           test "$RESULT" = true
           SQL="LOAD '/duckdb_build_dir/build/release/extension/root/root.duckdb_extension'; SELECT count(*)=12 AND sum(fNHits)=78 FROM read_root('$ROOT_FILE',path_prefix:='/fixed/fNHits',reader_mode:='serialized');"
-          RESULT=$(printf '%s\n' "$SQL" | build/release/duckdb -unsigned -csv -noheader :memory: | tail -1)
+          RESULT=$(printf '%s\n' "$SQL" | build/release/duckdb -unsigned -bail -csv -noheader :memory:)
           test "$RESULT" = true
           SQL="LOAD '/duckdb_build_dir/build/release/extension/root/root.duckdb_extension'; SELECT count(*)=3 AND sum(h.value::BIGINT*w.value::BIGINT)=31214 FROM read_root_dataset('$IDX_DIR','/spdsim/MCTracks/fUniqueID',reader_mode:='serialized') h JOIN read_root_dataset('$IDX_DIR','/spdsim/MCTracks/fUniqueID',reader_mode:='serialized') w USING (event_fk, MCTracks_idx);"
-          RESULT=$(printf '%s\n' "$SQL" | build/release/duckdb -unsigned -csv -noheader :memory: | tail -1)
+          RESULT=$(printf '%s\n' "$SQL" | build/release/duckdb -unsigned -bail -csv -noheader :memory:)
           test "$RESULT" = true
           SQL="LOAD '/duckdb_build_dir/build/release/extension/root/root.duckdb_extension'; SELECT count(*)=5 FROM read_root_dataset('$IDX_DIR','/spdsim/MCTracks/fUniqueID') h JOIN read_root_dataset('$IDX_DIR','/spdsim/MCTracks/fUniqueID') w USING (event_fk);"
-          RESULT=$(printf '%s\n' "$SQL" | build/release/duckdb -unsigned -csv -noheader :memory: | tail -1)
+          RESULT=$(printf '%s\n' "$SQL" | build/release/duckdb -unsigned -bail -csv -noheader :memory:)
           test "$RESULT" = true
           SQL="LOAD '/duckdb_build_dir/build/release/extension/root/root.duckdb_extension'; EXPLAIN SELECT h.value, w.value FROM read_root_dataset('$IDX_DIR','/spdsim/MCTracks/fUniqueID') h JOIN read_root_dataset('$IDX_DIR','/spdsim/MCTracks/fUniqueID') w USING (event_fk, MCTracks_idx);"
           PLAN=$(printf '%s\n' "$SQL" | build/release/duckdb -unsigned -csv -noheader :memory:)
           printf '%s\n' "$PLAN" | grep -q ROOT_STRUCTURAL_JOIN
           python3 -u test/production/test_iceberg_refresh.py build/release/duckdb build/release/extension/root/root.duckdb_extension "$ROOT_FILE" "$ROOT_DIR/bin/root"
           mkdir -p "$ICEBERG_TEST_DIR"
-          SQL="LOAD '/duckdb_build_dir/build/release/extension/root/root.duckdb_extension'; SELECT count(*) FROM root_build_index('$ROOT_FILE','spdsim','/spdsim/MCTracks/fUniqueID,/spdsim/event_x','$ICEBERG_TEST_DIR',reader_mode:='serialized',catalog_mode:='sqlite',index_threads:=1,update_mode:='replace');"
+          SQL="LOAD '/duckdb_build_dir/build/release/extension/root/root.duckdb_extension'; SELECT count(*) FROM root_build_index('$ROOT_FILE','spdsim','/spdsim/MCTracks/fUniqueID,/spdsim/event_x','$ICEBERG_TEST_DIR',reader_mode:='serialized',catalog_mode:='sqlite',index_threads:=1,update_mode:='replace') WHERE status='OK';"
           for generation in 1 2; do
-            RESULT=$(printf '%s\n' "$SQL" | build/release/duckdb -unsigned -bail -csv -noheader :memory: | tail -1)
+            RESULT=$(printf '%s\n' "$SQL" | build/release/duckdb -unsigned -bail -csv -noheader :memory:)
             test "$RESULT" = 1
           done
           SQL="LOAD '/duckdb_build_dir/build/release/extension/root/root.duckdb_extension'; SELECT count(*)=2 FROM root_iceberg_metadata_scan('$ICEBERG_TEST_DIR','commits',0,[]::VARCHAR[],[]::VARCHAR[]); SELECT count(*)=0 FROM root_iceberg_metadata_scan('$ICEBERG_TEST_DIR','files',0,['missing-column-id'],[]::VARCHAR[]); SELECT sum(value)=306 FROM read_root_dataset('$ICEBERG_TEST_DIR','/spdsim/MCTracks/fUniqueID',reader_mode:='serialized');"

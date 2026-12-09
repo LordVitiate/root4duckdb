@@ -2,9 +2,12 @@
 #include "TFile.h"
 #include "TNamed.h"
 #include "TTree.h"
-#include "TVector3.h"
+#include "TAttLine.h"
+#include "TBranch.h"
+#include "TObjArray.h"
 
 #include <initializer_list>
+#include <stdexcept>
 #include <vector>
 
 void make_physical(const char* output, int extra_entries = 0)
@@ -13,15 +16,19 @@ void make_physical(const char* output, int extra_entries = 0)
     TTree tree("spdsim", "Split collection regression");
     auto* tracks = new TClonesArray("TNamed", 4);
     auto* particles = new TClonesArray("TNamed", 4);
-    auto* event = new TVector3(7, 0, 0);
+    auto* event = new TAttLine(7, 2, 3);
     tree.Branch("MCTracks", &tracks, 32000, 99);
     tree.Branch("MCParticles", &particles, 32000, 99);
-    tree.Branch("MCEvent.", "TVector3", &event, 32000, 99);
+    auto* event_branch = tree.Branch("MCEvent.", "TAttLine", &event, 32000, 99);
+    if (!event_branch || !event_branch->GetListOfBranches() || event_branch->GetListOfBranches()->GetEntries() == 0)
+    {
+        throw std::runtime_error("MCEvent fixture must have split physical leaves");
+    }
     Double_t event_x = 0;
     tree.Branch("event_x", &event_x, "event_x/D");
     const auto fill = [&]()
     {
-        event_x = event->X();
+        event_x = event->GetLineColor();
         tree.Fill();
     };
     new ((*tracks)[0]) TNamed("track-0", "");
@@ -33,25 +40,29 @@ void make_physical(const char* output, int extra_entries = 0)
     fill();
     tracks->Clear("C");
     particles->Clear("C");
-    event->SetX(8);
+    event->SetLineColor(8);
     fill();
     new ((*tracks)[0]) TNamed("track-2", "");
     new ((*particles)[0]) TNamed("particle-2", "");
     tracks->At(0)->SetUniqueID(103);
     particles->At(0)->SetUniqueID(888);
-    event->SetX(9);
+    event->SetLineColor(9);
     fill();
     for (int i = 0; i < extra_entries; ++i)
     {
         tracks->Clear("C");
         particles->Clear("C");
-        event->SetX(10 + i);
+        event->SetLineColor(static_cast<Color_t>(10 + i));
         fill();
     }
     tree.Write();
-    TTree same_name("TVector3", "Class and tree name collision");
-    auto* named = new TVector3(3, 4, 5);
-    same_name.Branch("TVector3", "TVector3", &named, 32000, 99);
+    TTree same_name("TAttLine", "Class and tree name collision");
+    auto* named = new TAttLine(3, 4, 5);
+    auto* named_branch = same_name.Branch("TAttLine", "TAttLine", &named, 32000, 99);
+    if (!named_branch || !named_branch->GetListOfBranches() || named_branch->GetListOfBranches()->GetEntries() == 0)
+    {
+        throw std::runtime_error("TAttLine collision fixture must have split physical leaves");
+    }
     same_name.Fill();
     same_name.Write();
     TTree fixed("fixed", "Fixed array leaf with a dimensioned branch name");
