@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/images/NewBanner.png" alt="ROOT to SQL" width="100%">
+<img src="assets/images/Root4duckdb Winter Analytics Banner.png" alt="ROOT to SQL" width="100%">
 
 <p>
   <a href="https://github.com/LordVitiate/root4duckdb/releases/latest">
@@ -12,7 +12,7 @@
   <a href="https://duckdb.org/community_extensions/extensions/root">
     <img alt="DuckDB Community Extension" src="https://img.shields.io/badge/DuckDB%20Community-root-B255FF">
   </a>
-  <img alt="DuckDB dev" src="https://img.shields.io/badge/DuckDB-dev%20v2.0.0-FFF000">
+  <img alt="DuckDB" src="https://img.shields.io/badge/DuckDB-Cyanoptera%202.0.0-FFF000">
   <img alt="CERN ROOT" src="https://img.shields.io/badge/CERN%20ROOT-6.40-2c6aa6">
   <img alt="Platform" src="https://img.shields.io/badge/platform-Linux%20x86__64-lightgrey">
   <img alt="License" src="https://img.shields.io/badge/license-MIT-orange">
@@ -20,7 +20,8 @@
 
 </div>
 
-## Latest news 🍂
+## Latest news ❄️
+- **2026-12-10 — ROOT4DuckDB v3.12.0 released.** Our next development priorities are **extension stability, comprehensive validation and benchmarking**, further development of graph-inspired query optimizations, RNTuple support, and seamless access to CERN Open Data.
 - **2026-11-03 — One TRILLION indexed ROOT values!** ROOT4DuckDB indexed **1.08 trillion values** across **1,396 ROOT files with real experimental data** (5.14 TB) on a single node (16 vCPU, 30 GB RAM) in approximately 95 minutes, averaging **189 million indexed values/s**. The resulting Apache Iceberg metadata index occupies just 138 MiB. 🏆 **The 2026 Ig-Nobel-eynik Prize for outstanding achievements in unfounded skepticism** has officially been awarded to its one and only nominee. Congratulations to the laureate!
 - **2026-11-02** — 🎉 We [joined](https://duckdb.org/community_extensions/extensions/root) the community!
 - **2026-10-27 — DuckDB 2.0 migration.** The development branch builds against DuckDB 2.0.0 (Cyanoptera).
@@ -34,33 +35,45 @@
 
 <img src="./assets/images/root4duckdb-demo.gif" alt="ROOT4DuckDB Demo" width="600"/>
 
-The current binary release requires:
+### Install from DuckDB Community Extensions
 
-- Linux x86-64 with glibc 2.34 or newer;
-- DuckDB 1.4.5;
-- a compatible CERN ROOT 6.40 installation.
-
-The development source build targets **DuckDB 2.0.0**. The published binary release above has different compatibility requirements; use the appropriate DuckDB and ROOT runtime.
-
-Download the extension:
-
-```bash
-curl -fL \
-  https://github.com/LordVitiate/root4duckdb/releases/latest/download/root.duckdb_extension \
-  -o root.duckdb_extension
+```sql
+INSTALL root FROM community;
+LOAD root;
 ```
 
-The extension is not signed with an official DuckDB key:
+See the [compatibility matrix](https://duckdb.org/community_extensions/extensions/root#compatibility-matrix) for available builds. Community Extensions may provide an earlier version than the latest GitHub release.
+
+### Manual installation
+
+The current binary release requires:
+
+- DuckDB **2.0.0**;
+- Linux x86-64;
+- a compatible CERN ROOT installation and C++ runtime.
+
+Available builds:
+
+| Platform | ROOT version | Download |
+|---|---|---|
+| CERN EL9 | 6.40.04 | [Extension](https://github.com/LordVitiate/root4duckdb/releases/download/v3.12.0/root4duckdb-v3.12.0-capi-v2.0.0-el9-x86_64.duckdb_extension) |
+| Ubuntu 24.04 | 6.36.14 (Snap) | [Extension](https://github.com/LordVitiate/root4duckdb/releases/download/v3.12.0/root4duckdb-v3.12.0-capi-v2.0.0-linux_amd64-root-6.36.14.duckdb_extension) |
+
+Download the appropriate extension and rename it to `root.duckdb_extension`.
+
+The standalone extension is not signed with an official DuckDB key. Start DuckDB with:
 
 ```bash
 duckdb -unsigned
 ```
 
-Load it:
+Load the extension:
 
 ```sql
 LOAD './root.duckdb_extension';
 ```
+
+### Read ROOT data
 
 Inspect a ROOT file:
 
@@ -69,35 +82,38 @@ SELECT *
 FROM read_root('events.root');
 ```
 
+Inspect the structure of a ROOT tree:
+
+```sql
+SELECT *
+FROM root_describe('events.root', '/Events');
+```
+
 Read a primitive branch from a TTree:
 
 ```sql
 SELECT energy
-FROM read_root(
-    'events.root',
-    path_prefix := '/Events'
-);
+FROM read_root('events.root', path_prefix := '/Events');
 ```
 
-Read a nested experiment object using its ROOT dictionary:
+Read a nested C++ object using its ROOT dictionary:
 
 ```sql
 SELECT *
 FROM read_root(
     'events.root',
-    dictionary := 'libExperiment.so',
+    dictionary := 'libEvent.so',
     path_prefix := '/Event/tracks/momentum'
 );
 ```
+
+The `path_prefix` parameter identifies the object or collection to read inside the ROOT file.
 
 Query a ROOT histogram:
 
 ```sql
 SELECT x_low, x_high, content, error
-FROM read_root(
-    'analysis.root',
-    path_prefix := '/analysis/mass'
-);
+FROM read_root('analysis.root', path_prefix := '/analysis/mass');
 ```
 
 ## Why root4duckdb?
@@ -139,19 +155,26 @@ ROOT4DuckDB hides the physical traversal while preserving the logical structure 
 
 ## Performance
 
-A measured direct scan decoded:
+ROOT4DuckDB indexed over **one trillion values** from a large-scale scientific dataset on a single computing node.
 
 | Metric | Result |
 |---|---:|
-| Remote ROOT files | 117 |
-| Values | 10,696,574,044 |
-| Wall time | 10 min 44 s |
-| Sustained rate | 16.6 million values/s |
-| Peak memory | approximately 1.3 GiB |
+| ROOT files indexed | 1,396 |
+| Original data size | 5.14 TB |
+| Events | 1,337,375,629 |
+| Indexed logical paths | 9 |
+| Indexed values | **1,080,494,681,830** |
+| Indexing time | 1 h 35 min |
+| Average indexing rate | **189 million values/s** |
+| Computing resources | 16 vCPU, 30 GB RAM |
+| Peak memory | approximately 2.75 GiB |
+| Apache Iceberg index size | **138 MiB** |
 
-An indexed validation query reduced 2,960 baskets to one basket, five entries and 25 decoded values.
+The original ROOT files remain unchanged. Only metadata is stored in Apache Iceberg, enabling selective access, reusable statistics and structure-aware SQL queries.
 
-These are measured workloads, not universal performance claims. See [Direct multi-file scans and performance](docs/direct-multifile-scan.md).
+The published index covers 1,396 of the 1,400 input files; four unavailable sources were excluded during recovery. Successful queries against the recovered index were subsequently verified.
+
+These are measured results from a real scientific workload, not universal performance claims.
 
 ## Release files
 
@@ -195,9 +218,10 @@ doxygen Doxyfile
 
 ## Status
 
-ROOT4DuckDB is a research prototype.
+ROOT4DuckDB is an actively developed scientific data access and analytics platform, already used in large-scale scientific data analysis.
 
-Correctness takes priority over forcing an optimization. When a narrow reader cannot prove that it preserves the result, ROOT4DuckDB falls back to the universal ROOT reader or fails explicitly.
+Development focuses on correctness, stability, performance, reproducibility and compatibility with existing scientific software and data formats.
+
 
 ## SAST Tools
 
