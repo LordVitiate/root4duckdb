@@ -440,6 +440,17 @@ bool LoadNextEntry(ClientContext& context, const DatasetBindData& bind, DatasetL
         }
         local.pending_get_entry_calls += object_entry.LoadCount();
         const auto prior_loads = object_entry.LoadCount();
+        if (global.graph_coordinates && local.path_reader.SerializedActive())
+        {
+            const auto* coordinates = global.graph_coordinates->Find(file_plan.file_id, entry,
+                                                                      file_plan.event_base + entry);
+            if (!coordinates)
+            {
+                continue;
+            }
+            local.entry_selection = local.entry_selection.Intersect(*coordinates);
+            local.entry_selection_active = !local.entry_selection.IsAll();
+        }
         if (local.entry_selection.Empty()) continue;
         const SelectionSpanSet* selection = local.entry_selection_active ? &local.entry_selection : nullptr;
         if (local.path_reader.SerializedActive() && global.structural_selection_active &&

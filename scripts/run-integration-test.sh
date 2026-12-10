@@ -294,6 +294,86 @@ if [[ "$VECTOR_INDEX_RESULT" != $'true\ntrue' ]]; then
 fi
 echo '[OK] standalone ROOT vector indexed value path'
 
+"$DUCKDB_BIN" "${DUCKDB_ARGS[@]}" :memory: < "$PROJECT_DIR/test/graph/selection.sql" > "$WORK_DIR/graph-selection.log"
+if ! grep -Fq 'Graph Selection:' "$WORK_DIR/graph-selection.log" ||
+   ! grep -Fq 'Graph Runtime Keys' "$WORK_DIR/graph-selection.log"; then
+    echo "graph selection optimizer did not publish runtime keys in the native plan" >&2
+    exit 1
+fi
+GRAPH_NATIVE_PROFILE="$("$DUCKDB_BIN" "${DUCKDB_ARGS[@]}" -bail :memory: <<'SQL'
+SET threads=1;
+SET disabled_optimizers='compressed_materialization';
+CREATE TEMP TABLE graph_blocks AS SELECT i AS id,i//245760 AS a,(i//122880)%2 AS b FROM range(491520) r(i);
+CREATE TEMP TABLE graph_keys AS SELECT * FROM (VALUES (0::BIGINT,0::BIGINT),(1::BIGINT,1::BIGINT)) t(a,b);
+SET root_graph_selection=false;
+CREATE TEMP TABLE graph_expected AS SELECT sum(t.id) AS total FROM graph_blocks t SEMI JOIN graph_keys k USING(a,b);
+SET root_graph_selection=true;
+SELECT CASE WHEN (SELECT sum(t.id) FROM graph_blocks t SEMI JOIN graph_keys k USING(a,b))=(SELECT total FROM graph_expected) THEN true ELSE error('graph pruning changed result') END;
+EXPLAIN ANALYZE SELECT sum(t.id) FROM graph_blocks t SEMI JOIN graph_keys k USING(a,b);
+SQL
+)"
+if ! grep -Eq 'Row Groups Scanned: *2 */ *4' <<< "$GRAPH_NATIVE_PROFILE" ||
+   ! grep -Fq 'Graph Runtime Keys' <<< "$GRAPH_NATIVE_PROFILE" ||
+   ! grep -Fq 'bounded envelopes' "$WORK_DIR/graph-selection.log"; then
+    echo "graph native row-group or large selection regression: $GRAPH_NATIVE_PROFILE" >&2
+    exit 1
+fi
+for graph_case in DEFAULT OFFSET; do
+    graph_profile="$(sed -n "/GRAPH_PROFILE_${graph_case}/,/GRAPH_PROFILE_${graph_case}_END/p" "$WORK_DIR/graph-selection.log")"
+    if ! grep -Fq 'Graph Runtime Keys' <<< "$graph_profile"; then
+        echo "graph selection inactive under default optimizers: $graph_case" >&2
+        exit 1
+    fi
+done
+if ! grep -Fq 'budget fallback' "$WORK_DIR/graph-selection.log"; then
+    echo "graph selection did not report the memory-budget fallback" >&2
+    exit 1
+fi
+GRAPH_ROOT_RESULT="$("$DUCKDB_BIN" "${DUCKDB_ARGS[@]}" -csv -noheader :memory: <<SQL
+SET threads=1;
+SET disabled_optimizers='compressed_materialization';
+CREATE TEMP TABLE graph_keys AS SELECT source_id,entry_id,pt_idx FROM read_root_dataset('$WORK_DIR/vector_index','/Vectors/Particles/pt/value',reader_mode:='serialized') WHERE value IN (11,42);
+SET root_graph_selection=true;
+SELECT list(t.value ORDER BY t.value)=[11,42] FROM read_root_dataset('$WORK_DIR/vector_index','/Vectors/Particles/pt/value',reader_mode:='serialized') t SEMI JOIN graph_keys k USING(source_id,entry_id,pt_idx);
+SQL
+)"
+if [[ "$GRAPH_ROOT_RESULT" != true ]]; then
+    echo "graph ROOT composite selection regression: $GRAPH_ROOT_RESULT" >&2
+    exit 1
+fi
+GRAPH_ROOT_PROFILE="$("$DUCKDB_BIN" "${DUCKDB_ARGS[@]}" :memory: <<SQL
+SET threads=1;
+SET disabled_optimizers='compressed_materialization';
+CREATE TEMP TABLE graph_keys AS SELECT source_id,entry_id,pt_idx FROM read_root_dataset('$WORK_DIR/vector_index','/Vectors/Particles/pt/value',reader_mode:='serialized') WHERE value IN (11,42);
+SET root_graph_selection=true;
+EXPLAIN ANALYZE SELECT t.value FROM read_root_dataset('$WORK_DIR/vector_index','/Vectors/Particles/pt/value',reader_mode:='serialized') t SEMI JOIN graph_keys k USING(source_id,entry_id,pt_idx);
+SQL
+)"
+if ! grep -Fq 'Graph Selection:' <<< "$GRAPH_ROOT_PROFILE" ||
+   ! grep -Fq 'Graph Runtime Keys' <<< "$GRAPH_ROOT_PROFILE"; then
+    echo "graph ROOT scan did not receive runtime keys: $GRAPH_ROOT_PROFILE" >&2
+    exit 1
+fi
+if ! grep -Fq 'Graph Coordinate Selection' <<< "$GRAPH_ROOT_PROFILE" ||
+   [[ "$(profile_metric 'Decoded Values' <<< "$GRAPH_ROOT_PROFILE")" != 2 ]]; then
+    echo "graph ROOT coordinate selection did not restrict decoding: $GRAPH_ROOT_PROFILE" >&2
+    exit 1
+fi
+GRAPH_EVENT_RESULT="$("$DUCKDB_BIN" "${DUCKDB_ARGS[@]}" -csv -noheader :memory: <<SQL
+SET threads=1;
+SET disabled_optimizers='compressed_materialization';
+CREATE TEMP TABLE graph_keys AS SELECT event_fk,pt_idx FROM read_root_dataset('$WORK_DIR/vector_index','/Vectors/Particles/pt/value',reader_mode:='serialized') WHERE value IN (11,42);
+SET root_graph_selection=true;
+SELECT list(t.value ORDER BY t.value)=[11,42] FROM read_root_dataset('$WORK_DIR/vector_index','/Vectors/Particles/pt/value',reader_mode:='serialized') t SEMI JOIN graph_keys k USING(event_fk,pt_idx);
+SQL
+)"
+if [[ "$GRAPH_EVENT_RESULT" != true ]]; then
+    echo "graph ROOT event coordinate selection regression: $GRAPH_EVENT_RESULT" >&2
+    exit 1
+fi
+echo '[OK] graph selection SQL regression matrix and ROOT composite selection'
+
+
 VARIABLE_PROGRESS="$(ROOT4DUCKDB_DEBUG=1 ROOT4DUCKDB_SCAN_PROGRESS=log "$DUCKDB_BIN" "${DUCKDB_ARGS[@]}" :memory: \
     -c "EXPLAIN ANALYZE SELECT sum(value) FROM read_root('$VARIABLE_FIXTURE',path_prefix:='/Events/Muon_pt') WHERE entry_id BETWEEN 1 AND 4;" 2> "$WORK_DIR/variable-progress.log")"
 if [[ "$(profile_metric 'ROOT Entries Advanced' <<< "$VARIABLE_PROGRESS")" != 4 ]] ||
@@ -365,7 +445,7 @@ echo "[ROOT] fixture dictionary=$WORK_DIR/build/libTestEvent_rdict.pcm" >&2
 # by the mixed-layout regression (a, b, c, packed, ancestor).
 mv "$WORK_DIR/data/cursor.root" "$WORK_DIR/cursor.root"
 mv "$WORK_DIR/data/serialized_page.root" "$WORK_DIR/serialized_page.root"
-for name in browser physical_split compression_sections class_collision class_ambiguous class_collision_paged prefetch; do
+for name in browser physical_split compression_sections class_collision class_ambiguous class_collision_paged prefetch string_selection; do
     mv "$WORK_DIR/data/$name.root" "$WORK_DIR/$name.root"
 done
 if [[ "$(find "$WORK_DIR/data" -maxdepth 1 -type f -name '*.root' | wc -l)" -ne 5 ]]; then
@@ -373,6 +453,27 @@ if [[ "$(find "$WORK_DIR/data" -maxdepth 1 -type f -name '*.root' | wc -l)" -ne 
     find "$WORK_DIR/data" -maxdepth 1 -type f -name '*.root' -print >&2
     exit 1
 fi
+
+STRING_SELECTION_RESULT="$("$DUCKDB_BIN" "${DUCKDB_ARGS[@]}" -bail -csv -noheader :memory: <<SQL
+CREATE TEMP VIEW auto_detectors AS SELECT * FROM read_root('$WORK_DIR/string_selection.root',
+    dictionary := '$WORK_DIR/build/libTestEvent.so', path_prefix := '/TestSetup/detectors', reader_mode := 'auto');
+CREATE TEMP VIEW object_detectors AS SELECT * FROM read_root('$WORK_DIR/string_selection.root',
+    dictionary := '$WORK_DIR/build/libTestEvent.so', path_prefix := '/TestSetup/detectors', reader_mode := 'object');
+WITH a AS (SELECT entry_id,detectors_idx,name,code FROM auto_detectors WHERE name IN ('A','C')),
+     b AS (SELECT entry_id,detectors_idx,name,code FROM object_detectors WHERE name IN ('A','C'))
+SELECT (SELECT count(*) FROM a)=3 AND NOT EXISTS ((SELECT * FROM a EXCEPT ALL SELECT * FROM b)
+    UNION ALL (SELECT * FROM b EXCEPT ALL SELECT * FROM a));
+SELECT list(code ORDER BY entry_id,detectors_idx)=[10,30,50] FROM auto_detectors WHERE name IN ('A','C');
+SELECT list(name ORDER BY entry_id,detectors_idx)=['A','C','A'] FROM auto_detectors WHERE name IN ('A','C');
+SELECT list(name ORDER BY entry_id,detectors_idx)=['C','B','A'] FROM auto_detectors WHERE code>=30;
+SELECT count(*)=0 FROM auto_detectors WHERE name='missing';
+SQL
+)"
+if [[ "$STRING_SELECTION_RESULT" != $'true\ntrue\ntrue\ntrue\ntrue' ]]; then
+    echo "semantic string filter auto/object parity failed: $STRING_SELECTION_RESULT" >&2
+    exit 1
+fi
+echo "[OK] semantic string predicates preserve auto/object row parity" >&2
 
 PREFETCH_RESULT="$("$DUCKDB_BIN" "${DUCKDB_ARGS[@]}" -csv -noheader :memory: <<SQL
 SET threads=1;
@@ -3630,6 +3731,22 @@ fi
 
 cat > "$WORK_DIR/metadata-count.sql" <<SQL
 LOAD parquet;
+CREATE TEMP TABLE count_reference AS
+SELECT count(*) AS n FROM read_root('$WORK_DIR/data/[abc].root',
+    dictionary := '$WORK_DIR/build/libTestEvent.so',path_prefix := '/TestEvent/vecHit');
+SELECT CASE WHEN (SELECT count(*) FROM read_root_dataset('$WORK_DIR/index','/TestEvent/vecHit/u',
+    dictionary := '$WORK_DIR/build/libTestEvent.so'))=(SELECT n FROM count_reference)
+    AND (SELECT n FROM count_reference)=11 THEN true ELSE error('metadata count mismatch') END;
+SELECT CASE WHEN (SELECT count(*) FROM read_root_dataset('$WORK_DIR/index','/TestEvent/vecHit/u',
+    dictionary := '$WORK_DIR/build/libTestEvent.so',row_limit:=0))=0
+    AND (SELECT count(*) FROM read_root_dataset('$WORK_DIR/index','/TestEvent/vecHit/u',
+    dictionary := '$WORK_DIR/build/libTestEvent.so',row_limit:=3))=3
+    THEN true ELSE error('metadata count row_limit mismatch') END;
+SELECT CASE WHEN (SELECT count(value) FROM read_root_dataset('$WORK_DIR/index','/TestEvent/vecHit/u',
+    dictionary := '$WORK_DIR/build/libTestEvent.so'))=11
+    AND (SELECT count(*) FROM read_root_dataset('$WORK_DIR/index','/TestEvent/vecHit/u',
+    dictionary := '$WORK_DIR/build/libTestEvent.so') WHERE value IN (12345.0,23456.0))=0
+    THEN true ELSE error('metadata count filtered/value control mismatch') END;
 EXPLAIN ANALYZE
 SELECT count(*)
 FROM read_root_dataset(
@@ -3643,11 +3760,15 @@ METADATA_ONLY_ROWS="$(profile_metric 'Metadata-only Rows' <<<"$METADATA_COUNT_RE
 METADATA_DECODED_VALUES="$(profile_metric 'Decoded Values' <<<"$METADATA_COUNT_RESULT" || true)"
 METADATA_TASKS="$(profile_metric 'Coalesced Read Tasks' <<<"$METADATA_COUNT_RESULT" || true)"
 METADATA_OPENED="$(profile_metric 'Opened ROOT Files' <<<"$METADATA_COUNT_RESULT" || true)"
-if [[ "$METADATA_ONLY_ROWS" != "11" || "$METADATA_DECODED_VALUES" != "0" ||
-      "$METADATA_TASKS" != "0" || "$METADATA_OPENED" != "0" ]]; then
-    echo "COUNT(*) should use file cardinalities without task planning or ROOT decoding" >&2
+if [[ "$METADATA_ONLY_ROWS" != "0" || "$METADATA_DECODED_VALUES" != "0" ||
+      "$METADATA_TASKS" != "0" || "$METADATA_OPENED" != "0" ]] ||
+   ! grep -Fq 'ROOT Metadata Count' <<< "$METADATA_COUNT_RESULT" ||
+   [[ "$(grep -c '^true$' <<< "$METADATA_COUNT_RESULT")" != "3" ]]; then
+    echo "COUNT(*) must return one exact aggregate without virtual rows or ROOT decoding: $METADATA_COUNT_RESULT" >&2
     exit 1
 fi
+echo '[OK] metadata COUNT(*) returns one row without virtual scan rows'
+
 
 # Physical ancestor's fixed member must stream even with a small value limit.
 cat > "$WORK_DIR/serialized-fixed-pager.sql" <<SQL

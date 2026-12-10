@@ -112,6 +112,14 @@ bool PassesDatasetRowFilters(ClientContext& context, DatasetLocalState& local, c
                             const DatasetGlobalState& global, uint64_t event_fk, const RootPrimitiveValue& value,
                             const int32_t* indices, idx_t index_count)
 {
+    if (global.graph_coordinates)
+    {
+        const auto* coordinates = global.graph_coordinates->Find(local.value_source_id, local.value_entry_id, event_fk);
+        if (!coordinates || !coordinates->Accept(indices, index_count))
+        {
+            return false;
+        }
+    }
     for (idx_t i = 0; i < global.element_filters.size(); ++i)
     {
         const auto& binding = global.element_filters[i];

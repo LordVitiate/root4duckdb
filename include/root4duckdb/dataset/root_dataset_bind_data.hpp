@@ -41,6 +41,7 @@ struct DatasetBindData final : public TableFunctionData
     bool require_fresh_index = false;
     std::unordered_map<std::string, std::vector<EntryInterval>> entry_selection;
     bool entry_selection_active = false;
+    std::shared_ptr<const RootEntryCoordinateSelection> graph_coordinates;
     uint32_t max_open_files = 0;
     uint64_t memory_budget_bytes = 0;
     uint64_t estimated_reader_bytes = 512ULL * 1024ULL * 1024ULL;

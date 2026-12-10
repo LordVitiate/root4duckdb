@@ -40,6 +40,7 @@ struct DatasetGlobalState final : public GlobalTableFunctionState
     std::vector<RootFilterBinding> element_filters;
     std::vector<RootMultiColumnFilterBinding> multi_column_filters;
     bool structural_selection_active = false;
+    std::shared_ptr<const RootEntryCoordinateSelection> graph_coordinates;
     uint64_t planned_compressed_bytes = 0;
     uint64_t scheduled_read_bytes = 0;
     uint64_t planned_values = 0;

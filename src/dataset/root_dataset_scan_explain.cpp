@@ -123,6 +123,7 @@ InsertionOrderPreservingMap<string> DatasetScanExplain::Running(TableFunctionGet
     result["Decoded Values"] = std::to_string(global.decoded_values.load());
     result["Emitted Rows"] = std::to_string(global.emitted_rows.load());
     result["Structural Index Pushdown"] = global.structural_selection_active ? "true" : "false";
+    result["Graph Coordinate Selection"] = global.graph_coordinates ? "true" : "false";
     result["Reader Timing Enabled"] = global.reader_timing_enabled ? "true" : "false";
     if (global.reader_timing_enabled)
     {

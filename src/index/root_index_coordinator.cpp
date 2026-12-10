@@ -62,6 +62,15 @@ void RootIndexCoordinator::Run(ClientContext& context, TableFunctionInput& input
     {
         identity["parent_generation"] = reconciliation.Parent();
     }
+    std::string recovered_id;
+    const auto recoverable = bind.resume && !bind.dry_run
+                                 ? FindRootIndexResumeCandidate(staging_root, identity, recovered_id)
+                                 : fs::path{};
+    if (!bind.has_update_mode && !reconciliation.Parent().empty() &&
+        (recoverable.empty() || recovered_id != reconciliation.Parent()))
+    {
+        throw InvalidInputException("Existing ROOT index requires explicit update_mode: extend, refresh or replace");
+    }
     if (bind.dry_run)
     {
         const auto threads = WorkerCount(context, bind, state, files.size());
@@ -76,22 +85,17 @@ void RootIndexCoordinator::Run(ClientContext& context, TableFunctionInput& input
         return;
     }
     fs::path staging = staging_root / (".staging-" + state.snapshot_id);
-    if (bind.resume)
+    if (!recoverable.empty())
     {
-        std::string recovered_id;
-        const auto recoverable = FindRootIndexResumeCandidate(staging_root, identity, recovered_id);
-        if (!recoverable.empty())
+        state.snapshot_id = recovered_id;
+        staging = staging_root / (".staging-" + recovered_id);
+        if (recoverable != staging)
         {
-            state.snapshot_id = recovered_id;
-            staging = staging_root / (".staging-" + recovered_id);
-            if (recoverable != staging)
+            if (fs::exists(staging))
             {
-                if (fs::exists(staging))
-                {
-                    throw IOException("Cannot restore ROOT index checkpoint over existing staging");
-                }
-                fs::rename(recoverable, staging);
+                throw IOException("Cannot restore ROOT index checkpoint over existing staging");
             }
+            fs::rename(recoverable, staging);
         }
     }
     if (fs::exists(staging))

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-CAT="${ROOT4DUCKDB_JOIN_CATALOG:?Set ROOT4DUCKDB_JOIN_CATALOG}"
-DICT="${ROOT4DUCKDB_JOIN_DICTIONARY:?Set ROOT4DUCKDB_JOIN_DICTIONARY}"
+CAT="${ROOT4DUCKDB_JOIN_CATALOG:-/eos/experiment/compass/scratch/SSS/bakur_hodo/all_periods/hodo_w02_100/iceberg}"
+DICT="${ROOT4DUCKDB_JOIN_DICTIONARY:-/eos/experiment/compass/scratch/SSS/ontop-test/phast.8.051/lib/libPhast.so}"
 [[ -e "$CAT" && -f "$DICT" ]] || { echo "missing W02 catalog or PHAST dictionary" >&2; exit 2; }
 RESULT="$("$PROJECT_DIR/run-duckdb.sh" -unsigned -bail -csv -noheader :memory: <<SQL
 LOAD '$PROJECT_DIR/build/release/extension/root/root.duckdb_extension';

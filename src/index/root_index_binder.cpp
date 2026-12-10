@@ -136,6 +136,7 @@ unique_ptr<FunctionData> RootIndexBinder::Bind(TableFunctionBindInput& input, ve
     it = input.named_parameters.find("update_mode");
     if (it != input.named_parameters.end())
     {
+        result->has_update_mode = true;
         result->update_mode = it->second.ToString();
     }
     it = input.named_parameters.find("catalog_mode");

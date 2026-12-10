@@ -226,7 +226,7 @@ def _check_cmake_sources(validator: ProjectValidator) -> None:
     root_sources = {path.name for path in (validator.root / "src").glob("*.cpp")}
     if root_sources != entrypoints:
         validator.errors.append(f"src root must contain only registration entrypoints: {sorted(root_sources)}")
-    for module in ("core", "reader", "serialized", "direct", "index", "dataset", "join", "aggregate", "histogram", "iceberg"):
+    for module in ("core", "reader", "serialized", "direct", "index", "dataset", "join", "aggregate", "graph", "histogram", "iceberg"):
         if not (validator.root / "src" / module / "CMakeLists.txt").is_file():
             validator.errors.append(f"module CMake unit is missing: src/{module}/CMakeLists.txt")
     include_root = validator.root / "include/root4duckdb"
@@ -763,6 +763,7 @@ def _check_entrypoint_layout(validator: ProjectValidator) -> None:
         "src/direct/root_describe.cpp": ("RegisterRootDescribe", "RootDescribeBind"),
         "src/iceberg/root_iceberg_catalog.cpp": ("RegisterRootIcebergCatalog", "CatalogInspectBind"),
         "src/join/root_join_optimizer.cpp": ("RegisterRootJoinOptimizer", "OptimizeJoin"),
+        "src/graph/graph_selection_optimizer.cpp": ("RegisterGraphSelectionOptimizer", "OptimizeSelection"),
     }
     for path, (registration, callback) in registrations.items():
         source = validator.read(path)
@@ -1014,6 +1015,15 @@ def _check_retired_reader_api(validator: ProjectValidator) -> None:
 
 def _check_pvs_regressions(validator: ProjectValidator) -> None:
     """Reject unsafe forms previously caught by static analysis."""
+    partition = validator.read("src/iceberg/root_iceberg_partition.cpp")
+    validator.reject_tokens("partition receipt C++23 comparison", partition, (
+        'receipt.at("source") != source_hash',
+        'receipt.at("field") != field',
+    ))
+    validator.require_tokens("partition receipt typed comparison", partition, (
+        'receipt.at("source") != nlohmann::json(source_hash)',
+        'receipt.at("field") != nlohmann::json(field)',
+    ))
     read_root = validator.read("src/read_root.cpp")
     validator.require_tokens("read_root binder", read_root, ("RootScanBinder().Bind(",))
     validator.reject_tokens("read_root binder", read_root, ("ReadRootBinder",))

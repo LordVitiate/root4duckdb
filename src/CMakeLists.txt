@@ -7,7 +7,7 @@ set(ROOT4DUCKDB_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/root_dataset_stats.cpp
 )
 
-foreach(ROOT4DUCKDB_MODULE IN ITEMS core reader serialized direct index dataset join aggregate histogram iceberg)
+foreach(ROOT4DUCKDB_MODULE IN ITEMS core reader serialized direct index dataset join aggregate graph histogram iceberg)
     add_subdirectory(${ROOT4DUCKDB_MODULE})
 endforeach()
 

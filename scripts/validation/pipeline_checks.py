@@ -936,6 +936,11 @@ def _check_production(validator: ProjectValidator) -> None:
         "ROOT extension: 5/5 public functions registered",
         '"$DUCKDB_BIN" -unsigned -bail -cmd',
     ))
+    validator.require_tokens("ROOT fixture uses selected native executable", build_script, (
+        'root_bin="$("$ROOT_CONFIG_REAL" --bindir)/root"',
+        '"$root_bin" -l -b -q',
+        '[[ ! -s "$smoke_dir/test.root" ]]',
+    ))
     integration_script = validator.read("scripts/run-integration-test.sh")
     prerequisite_call = "check_test_prerequisites"
     for label, script, boundary in (

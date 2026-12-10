@@ -7,6 +7,8 @@
 #include "root4duckdb/direct/root_describe.hpp"
 #include "root4duckdb/iceberg/root_iceberg_catalog.hpp"
 #include "root4duckdb/join/root_join.hpp"
+#include "root4duckdb/graph/graph_selection_optimizer.hpp"
+#include "root4duckdb/aggregate/root_metadata_count_optimizer.hpp"
 #define DUCKDB_EXTENSION_MAIN
 
 #include "root4duckdb/core/root_extension.hpp"
@@ -59,6 +61,8 @@ void LoadRootInternal(ExtensionLoader& loader)
     rootlake::RegisterReadRootDataset(loader);
     rootlake::RegisterRootDatasetStats(loader);
     rootlake::RegisterRootJoinOptimizer(loader);
+    rootlake::graph::RegisterGraphSelectionOptimizer(loader);
+    rootlake::RegisterRootMetadataCountOptimizer(loader);
     RootDebug("LOAD.DATASET_READY", "before Iceberg registration");
     rootlake::RegisterRootIcebergCatalog(loader);
     RootDebug("LOAD.COMPLETE", "all functions registered");

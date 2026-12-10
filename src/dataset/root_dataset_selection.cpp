@@ -13,6 +13,26 @@
 #include <algorithm>
 #include <cstddef>
 
+namespace duckdb::rootlake
+{
+const SelectionSpanSet* RootEntryCoordinateSelection::Find(const std::string& source, uint64_t entry,
+                                                           uint64_t event) const
+{
+    if (by_event)
+    {
+        const auto found = events.find(event);
+        return found == events.end() ? nullptr : &found->second;
+    }
+    const auto file = files.find(by_source ? source : std::string());
+    if (file == files.end())
+    {
+        return nullptr;
+    }
+    const auto found = file->second.find(by_entry ? entry : 0);
+    return found == file->second.end() ? nullptr : &found->second;
+}
+}
+
 namespace duckdb::rootlake::dataset_execution
 {
 

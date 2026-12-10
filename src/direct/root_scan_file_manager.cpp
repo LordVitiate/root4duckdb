@@ -273,7 +273,13 @@ void RootScanFileManager::Open(const RootScanBindData& bind_data, RootScanGlobal
     std::vector<TBranch*> projected_branches;
     std::unordered_map<TBranch*, std::shared_ptr<rootlake::SerializedBasketCache>> serialized_basket_caches;
     TTree* projection_tree = nullptr;
-    bool all_candidates_projectable = !serialized_candidates.empty();
+    bool all_candidates_projectable = !serialized_candidates.empty() &&
+        std::all_of(local_state->projected_relation_columns.begin(), local_state->projected_relation_columns.end(),
+                    [&](idx_t column_id)
+                    {
+                        return std::find(serialized_candidates.begin(), serialized_candidates.end(), column_id) !=
+                               serialized_candidates.end();
+                    });
     local_state->serialized_columns.reserve(serialized_candidates.size());
     for (const auto col_idx : serialized_candidates)
     {

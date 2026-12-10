@@ -65,4 +65,6 @@ ClassImp(TestGroup);
 ClassImp(TestLayer);
 ClassImp(TestPoint);
 ClassImp(TestCustom);
+ClassImp(TestDetector);
+ClassImp(TestSetup);
 ClassImp(TestEvent);

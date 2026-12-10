@@ -1,6 +1,6 @@
 {
   "name": "root4duckdb",
-  "version-string": "3.11.0",
+  "version-string": "3.12.0",
   "dependencies": [
     "nlohmann-json"
   ],

@@ -4,6 +4,7 @@
 #include "root4duckdb/dataset/root_dataset_catalog_types.hpp"
 #include "root4duckdb/core/root_entry_intervals.hpp"
 #include "root4duckdb/reader/root_primitive_value.hpp"
+#include "root4duckdb/serialized/root_selection_span_set.hpp"
 
 #include "duckdb/common/common.hpp"
 #include "duckdb/common/types.hpp"
@@ -40,6 +41,16 @@ struct PathPredicateBinding
     LogicalType value_type;
     std::vector<SchemaBinding> schemas;
     std::unordered_map<std::string, idx_t> schema_lookup;
+};
+
+struct RootEntryCoordinateSelection
+{
+    std::unordered_map<std::string, std::unordered_map<uint64_t, SelectionSpanSet>> files;
+    std::unordered_map<uint64_t, SelectionSpanSet> events;
+    bool by_event = false;
+    bool by_source = false;
+    bool by_entry = false;
+    const SelectionSpanSet* Find(const std::string& source, uint64_t entry, uint64_t event) const;
 };
 
 struct RootFilePlan

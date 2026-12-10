@@ -45,6 +45,7 @@ struct BuildIndexBindData final : public TableFunctionData
     bool resume = false;
     bool allow_source_removal = false;
     bool dry_run = false;
+    bool has_update_mode = false;
     std::string update_mode = "replace";
     std::string catalog_mode = "sqlite";
 };

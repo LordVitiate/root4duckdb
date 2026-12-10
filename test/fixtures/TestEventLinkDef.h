@@ -21,5 +21,8 @@
 #pragma link C++ class std::pair < Double_t, Int_t> + ;
 #pragma link C++ class std::vector < std::pair < Double_t, Int_t>> + ;
 #pragma link C++ class std::vector < std::vector < std::pair < Double_t, Int_t>>> + ;
+#pragma link C++ class TestDetector + ;
+#pragma link C++ class std::vector < TestDetector> + ;
+#pragma link C++ class TestSetup + ;
 #pragma link C++ class TestEvent + ;
 #endif

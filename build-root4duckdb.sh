@@ -696,7 +696,12 @@ echo "[OK] ROOT extension: 5/5 public functions registered"
 (
     smoke_dir="$(mktemp -d /tmp/root4duckdb-iceberg-smoke.XXXXXX)"
     trap 'rm -rf "$smoke_dir"' EXIT
-    root -l -b -q "$PROJECT_DIR/test/fixtures/make_physical.C(\"$smoke_dir/test.root\")"
+    root_bin="$("$ROOT_CONFIG_REAL" --bindir)/root"
+    "$root_bin" -l -b -q "$PROJECT_DIR/test/fixtures/make_physical.C(\"$smoke_dir/test.root\")"
+    if [[ ! -s "$smoke_dir/test.root" ]]; then
+        echo "[ERROR] ROOT fixture was not created by $root_bin: $smoke_dir/test.root" >&2
+        exit 1
+    fi
     smoke_result="$(timeout -k 5s 60s "$DUCKDB_BIN" -unsigned -bail -csv -noheader :memory: <<SQL
 LOAD '$ROOT_EXTENSION_SQL';
 SET threads=1;

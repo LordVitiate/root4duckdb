@@ -122,7 +122,8 @@ std::vector<RootIcebergPart> SplitPart(Connection& connection, const std::string
             throw IOException("Missing ROOT partition checkpoint receipt");
         }
         input >> receipt;
-        if (receipt.at("source") != source_hash || receipt.at("field") != field ||
+        if (receipt.at("source") != nlohmann::json(source_hash) ||
+            receipt.at("field") != nlohmann::json(field) ||
             receipt.at("parts").size() != groups.size())
         {
             throw IOException("ROOT partition checkpoint differs from source");

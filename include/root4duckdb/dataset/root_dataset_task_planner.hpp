@@ -14,6 +14,7 @@ class DatasetTaskPlanner final
   public:
     void Plan(ClientContext& context, const DatasetBindData& bind, DatasetGlobalState& global,
               optional_ptr<TableFilterSet> filters) const;
+    static bool SupportsMetadataCount(const DatasetBindData& bind);
     void PlanMetadataCount(ClientContext& context, const DatasetBindData& bind, DatasetGlobalState& global) const;
 
   private:

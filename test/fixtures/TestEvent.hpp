@@ -3,6 +3,7 @@
 
 #include "Rtypes.h"
 #include "TObject.h"
+#include "TString.h"
 
 #include <map>
 #include <set>
@@ -89,6 +90,21 @@ class TestCustom
     Double_t score = 0.0;
 
     ClassDef(TestCustom, 1);
+};
+
+class TestDetector
+{
+  public:
+    TString name;
+    Int_t code = 0;
+    ClassDef(TestDetector, 1);
+};
+
+class TestSetup
+{
+  public:
+    std::vector<TestDetector> detectors;
+    ClassDef(TestSetup, 1);
 };
 
 class TestEvent : public TestBase

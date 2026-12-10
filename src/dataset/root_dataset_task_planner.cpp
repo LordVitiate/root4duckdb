@@ -465,6 +465,13 @@ void DatasetTaskPlanner::Plan(ClientContext& context, const DatasetBindData& bin
     debug_plan("planned");
 }
 
+bool DatasetTaskPlanner::SupportsMetadataCount(const DatasetBindData& bind)
+{
+    return bind.path_predicates.empty() && bind.structural_filters.empty() &&
+           !bind.entry_selection_active && !bind.graph_coordinates &&
+           !bind.entry_pruning.known && !bind.event_pruning.known;
+}
+
 void DatasetTaskPlanner::PlanMetadataCount(ClientContext& context, const DatasetBindData& bind,
                                            DatasetGlobalState& global) const
 {

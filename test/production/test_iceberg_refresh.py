@@ -34,10 +34,11 @@ class RefreshTest(unittest.TestCase):
                                  f"LOAD {q(EXTENSION)}; {sql}"], capture_output=True, text=True, check=True)
         return list(csv.reader(io.StringIO(result.stdout)))
 
-    def build(self, files, mode="replace", paths=X, options=""):
+    def build(self, files, mode=None, paths=X, options=""):
         inventory = q(json.dumps([str(p) for p in files]))
+        update = "" if mode is None else f",update_mode:={q(mode)}"
         return self.query(f"SELECT status,snapshot_id,message FROM root_build_index({inventory},'spdsim',{q(paths)},"
-                          f"{q(self.catalog)},reader_mode:='serialized',index_threads:=1,update_mode:={q(mode)}{options})")
+                          f"{q(self.catalog)},reader_mode:='serialized',index_threads:=1{update}{options})")
 
     def members(self, generation):
         return self.query(f"SELECT root_uri,logical_path,physical_snapshot_id,event_base,total_entries FROM "
@@ -59,6 +60,21 @@ class RefreshTest(unittest.TestCase):
         self.assertEqual(self.query(f"SELECT state,root_snapshot_id FROM {relation}"),
                          [["COMMITTED", self.initial]])
         self.assertEqual(self.query(f"SELECT count(*) FROM {relation}"), [["1"]])
+
+    def test_existing_catalog_requires_explicit_mode(self):
+        before = self.read()
+        members = self.members(self.initial)
+        for paths, options in ((X, ""), (TRACK, ""), (TRACK, ",resume:=true"), (TRACK, ",dry_run:=true")):
+            with self.assertRaises(subprocess.CalledProcessError) as error:
+                self.build([self.a, self.b], paths=paths, options=options)
+            self.assertIn("Existing ROOT index requires explicit update_mode", error.exception.stderr)
+            self.assertEqual(self.count(), "1")
+            self.assertEqual(self.members(self.initial), members)
+            self.assertEqual(self.read(), before)
+        generation = self.build([self.a, self.b], "replace", TRACK)[0][1]
+        self.assertNotEqual(generation, self.initial)
+        self.assertEqual({r[1] for r in self.members(generation)}, {TRACK})
+        self.assertEqual(self.members(self.initial), members)
 
     def test_unchanged_generation(self):
         rows = self.build([self.a, self.b], "refresh")
@@ -106,7 +122,7 @@ class RefreshTest(unittest.TestCase):
         self.assertEqual(self.count(), "1")
 
     def test_expiration_preserves_committed_generations(self):
-        self.build([self.a, self.b])
+        self.build([self.a, self.b], "replace")
         for dry_run in ("true", "false"):
             self.assertEqual(self.query(f"SELECT * FROM root_iceberg_expire_snapshots({q(self.catalog)},"
                                         f"'baskets',4102444800000,1,{dry_run})"), [["0", "false"]])

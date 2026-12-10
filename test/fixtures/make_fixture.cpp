@@ -191,6 +191,38 @@ static void WriteCompressionSectionFixture(const fs::path& path)
     delete event;
 }
 
+static void WriteStringSelectionFixture(const fs::path& path)
+{
+    TFile file(path.string().c_str(), "RECREATE");
+    if (file.IsZombie())
+    {
+        throw std::runtime_error("Cannot create string selection fixture");
+    }
+    TestSetup setup;
+    auto* pointer = &setup;
+    TTree tree("TestSetup", "Semantic string predicate fixture");
+    if (!tree.Branch("TestSetup", "TestSetup", &pointer, 32000, 1))
+    {
+        throw std::runtime_error("Cannot create TestSetup branch");
+    }
+    const auto add = [&](const char* name, Int_t code)
+    {
+        auto& detector = setup.detectors.emplace_back();
+        detector.name = name;
+        detector.code = code;
+    };
+    add("A", 10);
+    add("B", 20);
+    add("C", 30);
+    tree.Fill();
+    setup.detectors.clear();
+    tree.Fill();
+    add("B", 40);
+    add("A", 50);
+    tree.Fill();
+    tree.Write();
+}
+
 static void WritePhysicalSplitFixture(const fs::path& path)
 {
     TFile file(path.string().c_str(), "RECREATE");
@@ -363,6 +395,7 @@ int main(int argc, char** argv)
         }
         WriteFixture(output / "serialized_page.root", 700, {page_values}, 1);
         WriteBrowserFixture(output / "browser.root");
+        WriteStringSelectionFixture(output / "string_selection.root");
         WritePrefetchFixture(output / "prefetch.root");
         WritePhysicalSplitFixture(output / "physical_split.root");
         WriteCompressionSectionFixture(output / "compression_sections.root");

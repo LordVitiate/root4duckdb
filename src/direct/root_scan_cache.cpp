@@ -56,7 +56,15 @@ CacheResult ReadAndCacheEntry(ClientContext& context, const RootScanBindData& bi
     }
     if (!gstate.element_filters.empty() && bind_data.root_access.reader_mode != rootlake::RootReaderMode::OBJECT)
     {
-        return ReadAndCacheSelectedEntry(context, bind_data, gstate, lstate);
+        const auto active = [&](idx_t column_id) { return lstate.path_readers[column_id].SerializedActive(); };
+        const bool eligible = !lstate.serialized_columns.empty() &&
+            std::all_of(lstate.projected_relation_columns.begin(), lstate.projected_relation_columns.end(), active) &&
+            std::all_of(lstate.serialized_columns.begin(), lstate.serialized_columns.end(),
+                        [&](const auto& state) { return active(state.column_id); });
+        if (eligible || bind_data.root_access.reader_mode == rootlake::RootReaderMode::SERIALIZED)
+        {
+            return ReadAndCacheSelectedEntry(context, bind_data, gstate, lstate);
+        }
     }
     rootlake::RootAtomicTimingScope full_timing(gstate.reader_full_timing, gstate.reader_timing_enabled);
 

@@ -52,6 +52,7 @@ unique_ptr<GlobalTableFunctionState> DatasetScanStateFactory::CreateGlobal(Clien
         }
     }
     global->row_limit = bind.row_limit;
+    global->graph_coordinates = bind.graph_coordinates;
     if (const auto* mode = std::getenv("ROOT4DUCKDB_SCAN_PROGRESS"))
     {
         global->report_scan_progress = std::strcmp(mode, "log") == 0 || std::strcmp(mode, "1") == 0 ||
@@ -74,11 +75,8 @@ unique_ptr<GlobalTableFunctionState> DatasetScanStateFactory::CreateGlobal(Clien
                      });
     const bool has_materialized_filters =
         input.filters && (input.filters->HasFilters() || input.filters->HasMultiColumnFilters());
-    global->metadata_count_only = !has_materialized_filters && bind.path_predicates.empty() &&
-                                  bind.structural_filters.empty() &&
-                                  !bind.entry_selection_active && !bind.entry_pruning.known &&
-                                  !bind.event_pruning.known &&
-                                  no_materialized_projection;
+    global->metadata_count_only = !has_materialized_filters && no_materialized_projection &&
+                                  DatasetTaskPlanner::SupportsMetadataCount(bind);
     if (global->metadata_count_only)
     {
         DatasetTaskPlanner().PlanMetadataCount(context, bind, *global);
