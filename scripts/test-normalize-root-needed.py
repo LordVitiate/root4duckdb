@@ -65,6 +65,34 @@ class NormalizeDependenciesTest(unittest.TestCase):
                 module.normalize(payload, root)
             self.assertEqual(original, payload.read_bytes())
 
+    def test_bootstrap_exports_with_and_without_duckdb_version_script(self):
+        exports_module = SOURCE.parent.parent / 'cmake/RootBootstrapExports.cmake'
+        with tempfile.TemporaryDirectory(prefix='root4duckdb-exports-', dir='/tmp') as tmp:
+            root = pathlib.Path(tmp)
+            (root / 'fixture.c').write_text('int root_init_c_api(void) {return 42;}\nint internal_helper(void) {return 0;}\n')
+            (root / 'CMakeLists.txt').write_text(r'''cmake_minimum_required(VERSION 3.25)
+project(bootstrap_exports C)
+set(TARGET_NAME root)
+set(LOADABLE_EXTENSION_NAME root_loadable_extension)
+add_library(${LOADABLE_EXTENSION_NAME} SHARED fixture.c)
+if(UPSTREAM_EXPORTS)
+    set(EXPORTS_MAP "${CMAKE_CURRENT_BINARY_DIR}/${TARGET_NAME}_loadable_exports.map")
+    file(WRITE "${EXPORTS_MAP}" "{ global: root_init_c_api; local: *; };\n")
+    target_link_options(${LOADABLE_EXTENSION_NAME} PRIVATE "LINKER:--version-script=${EXPORTS_MAP}")
+    set_property(TARGET ${LOADABLE_EXTENSION_NAME} APPEND PROPERTY LINK_DEPENDS "${EXPORTS_MAP}")
+endif()
+include("${ROOT4DUCKDB_EXPORTS_MODULE}")
+''')
+            for upstream in ('OFF', 'ON'):
+                with self.subTest(upstream_exports=upstream):
+                    build = root / ('build-' + upstream)
+                    subprocess.run(['cmake', '-S', str(root), '-B', str(build), '-DUPSTREAM_EXPORTS=' + upstream,
+                                    '-DROOT4DUCKDB_EXPORTS_MODULE=' + str(exports_module.resolve())],
+                                   check=True, stdout=subprocess.DEVNULL)
+                    subprocess.run(['cmake', '--build', str(build)], check=True, stdout=subprocess.DEVNULL)
+                    output = subprocess.check_output(['nm', '-D', '--defined-only', str(build / 'libroot_loadable_extension.so')], text=True)
+                    self.assertEqual([line.split()[-1] for line in output.splitlines()], ['root_init_c_api'])
+
 
 if __name__ == '__main__':
     unittest.main()
